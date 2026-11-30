@@ -22,6 +22,8 @@ class Settings(BaseSettings):
 
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     embedding_service_enabled: bool = True
+    # Optional bounded result cache, scoped to the loaded model instance.
+    embedding_result_cache_mib: int = Field(default=0, ge=0, le=2048)
     embedding_service_url: str = "http://127.0.0.1:8765"
     embedding_service_host: str = "127.0.0.1"
     embedding_service_port: int = Field(default=8765, ge=1024, le=65535)
