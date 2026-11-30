@@ -2,7 +2,8 @@
 
 Runs the production extractor with unchanged output limits. No jobs are
 claimed, no extracted text is saved, and PostgreSQL/Qdrant are not modified.
-The options are experimental: they are never enabled in the live worker.
+Compare the former row conversion with the safe production optimization.
+Optional dimension-reset experiments are diagnostic only.
 """
 from __future__ import annotations
 
@@ -62,6 +63,13 @@ def select_files(*, limit: int, offset: int) -> list[tuple[Path | None, str]]:
         ]
 
 
+def legacy_row_values(row):
+    values = [attachments._cell_text(value) for value in row]
+    while values and not values[-1]:
+        values.pop()
+    return values
+
+
 def extract_variant(
     path: Path,
     filename: str,
@@ -69,6 +77,7 @@ def extract_variant(
     settings,
     keep_links: bool | None,
     reset_dimensions: bool,
+    legacy_rows: bool = False,
 ):
     original = attachments.load_workbook
     sheets: list[dict] = []
@@ -93,7 +102,11 @@ def extract_variant(
 
     start = time.perf_counter()
     cpu_start = time.process_time()
-    with patch.object(attachments, "load_workbook", loader):
+    row_converter = legacy_row_values if legacy_rows else attachments._xlsx_row_values
+    with (
+        patch.object(attachments, "load_workbook", loader),
+        patch.object(attachments, "_xlsx_row_values", row_converter),
+    ):
         result = attachments.extract_attachment(
             path,
             max_bytes=settings.attachment_max_bytes,
@@ -108,6 +121,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-files", type=int, default=12)
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--experimental-dimensions", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.max_files <= 100 or args.offset < 0:
         parser.error("Invalid file count or offset.")
@@ -118,9 +132,13 @@ def main() -> None:
         raise RuntimeError("No pending spreadsheets in the selected sample.")
     modes = [
         ("baseline", None, False),
-        ("without_external_links", False, False),
-        ("without_external_links_reset_dimensions", False, True),
+        ("safe_empty_padding", None, False),
     ]
+    if args.experimental_dimensions:
+        modes.extend([
+            ("without_external_links", False, False),
+            ("without_external_links_reset_dimensions", False, True),
+        ])
     totals = {
         label: {"seconds": 0.0, "cpu_seconds": 0.0, "compared": 0, "mismatches": 0}
         for label, _, _ in modes
@@ -137,6 +155,7 @@ def main() -> None:
         }), flush=True)
         reference, seconds, cpu, sheets = extract_variant(
             path, filename, settings=settings, keep_links=None, reset_dimensions=False,
+            legacy_rows=True,
         )
         # Fallback and non-extracted statuses do not establish that an
         # alternative reader is equivalent for real openpyxl text.
@@ -200,6 +219,8 @@ def main() -> None:
         "results": totals,
         "warning": "Baseline ran first; OS file cache may favor later reads.",
     }, indent=2, ensure_ascii=True), flush=True)
+    if base["compared"] == 0 or totals["safe_empty_padding"]["mismatches"]:
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
