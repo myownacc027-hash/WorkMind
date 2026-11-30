@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -12,6 +13,9 @@ from typing import Any
 
 from packages.common.config import get_settings
 from packages.processing.embedding_result_cache import ExactEmbeddingCache
+
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingDependencyError(RuntimeError):
@@ -160,6 +164,7 @@ def _embed_via_service(
 
     deadline = time.monotonic() + timeout_seconds
     last_error: Exception | None = None
+    transport_failures = 0
 
     while time.monotonic() < deadline:
         request = urllib.request.Request(
@@ -196,7 +201,24 @@ def _embed_via_service(
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = exc
-            break
+            transport_failures += 1
+            # /embed is read-only with respect to the document/index. Retry
+            # the request before the worker abandons a whole attachment
+            # batch. Keep the existing overall deadline and bound retries:
+            # repeated timeouts must not conceal a failed local service.
+            if transport_failures >= 3:
+                break
+            remaining = deadline - time.monotonic()
+            delay = 2 ** (transport_failures - 1)
+            if remaining <= delay:
+                break
+            logger.warning(
+                "Embedding transport failure (%s); retry %d/2 in %d s",
+                type(exc).__name__,
+                transport_failures,
+                delay,
+            )
+            time.sleep(delay)
 
     raise EmbeddingServiceError(
         f"Embedding service is unavailable: {last_error}"
