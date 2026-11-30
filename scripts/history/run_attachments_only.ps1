@@ -1,0 +1,400 @@
+﻿# Windows PowerShell 5.1. Run, watch or request a cooperative pause.
+# No history import, reindex, reset, snapshot deletion or DB repair.
+[CmdletBinding()]
+param(
+    [ValidateSet('Run','Watch','Stop')]
+    [string] $Mode = 'Run',
+    [string] $ProjectRoot = (Get-Location).Path,
+    [string] $VerifiedBackupPath = '',
+    [ValidatePattern('^[A-Za-z]$')]
+    [string] $DataDrive = 'D',
+    [ValidateRange(1,50)]
+    [int] $BatchSize = 5,
+    [ValidateRange(1,100)]
+    [int] $BatchesPerPass = 20,
+    [ValidateRange(10,10000)]
+    [int] $MinFreeDataGB = 100,
+    [ValidateRange(5,10000)]
+    [int] $MinFreeSystemGB = 20,
+    [ValidateRange(100,100000)]
+    [int] $IndexCheckEvery = 1000,
+    [ValidateRange(10,300)]
+    [int] $RefreshSeconds = 30,
+    [switch] $Resume
+)
+
+$ErrorActionPreference = 'Stop'
+$ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
+Set-Location -LiteralPath $ProjectRoot
+$exeDir = Join-Path $ProjectRoot '.venv\Scripts'
+$python = Join-Path $exeDir 'python.exe'
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw 'Не найдено окружение Python WorkMind.'
+}
+
+$env:PYTHONIOENCODING = 'utf-8:backslashreplace'
+$env:EMBEDDING_SERVICE_FALLBACK_LOCAL = 'false'
+$settingsCode = 'import json; from packages.common.config import Settings; s=Settings(); print(json.dumps({"home":str(s.workmind_home.resolve()),"run":str(s.run_dir.resolve()),"logs":str(s.logs_dir.resolve()),"text":str(s.attachment_text_dir.resolve()),"worker_status":str(s.attachment_worker_status_file.resolve()),"model":s.embedding_model,"embed_url":s.embedding_service_url,"embed_enabled":s.embedding_service_enabled}))'
+$settingsOutput = & $python -c $settingsCode | Out-String
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать настройки WorkMind.' }
+$cfg = $settingsOutput | ConvertFrom-Json
+$statePath = Join-Path $cfg.run 'attachments-only-state.json'
+$stopPath = Join-Path $cfg.run 'attachments-only-stop.request'
+$systemDrive = $env:SystemDrive.TrimEnd(':')
+$summaryPath = $null
+$state = $null
+
+function Log([string] $Message) {
+    $line = (Get-Date -Format 'dd.MM.yyyy HH:mm:ss') + '  ' + $Message
+    Write-Host $line
+    if ($summaryPath) {
+        Add-Content -LiteralPath $summaryPath -Value $line -Encoding UTF8
+    }
+}
+
+function Read-Json([string] $Path) {
+    Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+
+function Save-State {
+    $state.updated_utc = [DateTimeOffset]::UtcNow.ToString('o')
+    $tempPath = "$statePath.$PID.tmp"
+    $json = $state | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            if ([System.IO.File]::Exists($statePath)) {
+                [System.IO.File]::Replace($tempPath, $statePath, $null)
+            } else {
+                [System.IO.File]::Move($tempPath, $statePath)
+            }
+            return
+        } catch {
+            if ($attempt -eq 2) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+function Query-Json([string] $Sql) {
+    $result = & docker exec -e 'PGOPTIONS=-c statement_timeout=15000 -c lock_timeout=3000 -c default_transaction_read_only=on' workmind-postgres psql -X -q -t -A -v ON_ERROR_STOP=1 -U workmind -d workmind -c $Sql | Out-String
+    if ($LASTEXITCODE -ne 0) { throw 'Ошибка диагностического запроса PostgreSQL.' }
+    $result | ConvertFrom-Json
+}
+
+function Read-Queue {
+    $sql = @'
+SELECT json_build_object(
+    'total', count(*),
+    'completed', count(*) FILTER (WHERE status='completed'),
+    'pending', count(*) FILTER (WHERE status='pending'),
+    'ready', count(*) FILTER (WHERE status='pending' AND available_at<=now()),
+    'processing', count(*) FILTER (WHERE status='processing'),
+    'error', count(*) FILTER (WHERE status='error'),
+    'other', count(*) FILTER (WHERE status IS NULL OR status NOT IN ('completed','pending','processing','error'))
+)
+FROM processing_jobs
+WHERE job_type='index_attachment' AND source_type='attachment';
+'@
+    Query-Json $sql
+}
+
+function Assert-Queue($Queue) {
+    if ($Queue.processing -ne 0 -or $Queue.error -ne 0 -or $Queue.other -ne 0) {
+        throw ('Очередь требует проверки: ' + ($Queue | ConvertTo-Json -Compress))
+    }
+}
+
+function Read-AttachmentStates {
+    Query-Json "SELECT COALESCE(json_object_agg(status,n),'{}'::json) FROM (SELECT processing_status AS status,count(*) AS n FROM attachments GROUP BY processing_status) q;"
+}
+
+function Assert-Idle {
+    $writers = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.ProcessId -ne $PID -and $_.CommandLine -match 'workmind-(history-import|attachments-worker|attachments-backfill|worker|outlook|sync-now|documents-import|documents-reprocess|knowledge-import|knowledge-extract-now)\.exe|apps\.(history_importer\.(main|inventory)|attachment_processor\.(main|backfill|benchmark_[a-z_]+)|processing_worker\.main|outlook_collector\.main|sync_runner\.main|document_ingestion\.(main|reprocess)|knowledge_extraction_cli\.worker)|_backup_engine\.py|run_mail_first\.ps1'
+    })
+    if ($writers.Count -gt 0) {
+        $writers | Select-Object ProcessId, Name | Out-Host
+        throw 'Обнаружены другие процессы записи WorkMind.'
+    }
+}
+
+function Read-Space {
+    $d = Get-PSDrive -Name $DataDrive -ErrorAction Stop
+    $c = Get-PSDrive -Name $systemDrive -ErrorAction Stop
+    [pscustomobject]@{
+        data_gib = [math]::Round($d.Free / 1GB, 2)
+        system_gib = [math]::Round($c.Free / 1GB, 2)
+        ok = ($d.Free -ge ($MinFreeDataGB * 1GB) -and $c.Free -ge ($MinFreeSystemGB * 1GB))
+    }
+}
+
+function Assert-Space {
+    $space = Read-Space
+    if (-not $space.ok) {
+        throw ('Недостаточно места: ' + ($space | ConvertTo-Json -Compress))
+    }
+}
+
+function Read-Embedding {
+    Invoke-RestMethod -Uri ($cfg.embed_url.TrimEnd('/') + '/health') -TimeoutSec 10
+}
+
+function Assert-Embedding {
+    $health = Read-Embedding
+    if (-not $cfg.embed_enabled -or $health.status -ne 'ready' -or
+        $health.model -ne $cfg.model -or $health.dimension -le 0 -or
+        $null -eq $health.result_cache -or $health.result_cache.max_bytes -le 0) {
+        throw 'Сервис эмбеддингов не готов или кеш не включен.'
+    }
+}
+
+function Check-Index {
+    $output = & (Join-Path $exeDir 'workmind-index-admin.exe') check | Out-String
+    if ($LASTEXITCODE -ne 0) { throw ('Проверка индекса не пройдена: ' + $output) }
+    $result = $output | ConvertFrom-Json
+    if (-not $result.ok -or $result.count_delta -ne 0) { throw 'Нарушена согласованность индекса.' }
+    Log ('Индекс: ' + $result.database_indexed_chunks + ' векторов, расхождение 0.')
+}
+
+function Format-Duration([double] $Seconds) {
+    $span = [TimeSpan]::FromSeconds([math]::Max(0,$Seconds))
+    '{0} д. {1:00}:{2:00}:{3:00}' -f [math]::Floor($span.TotalDays),$span.Hours,$span.Minutes,$span.Seconds
+}
+
+function Watch-Session {
+    while ($true) {
+        try {
+            $queue = Read-Queue
+            $space = Read-Space
+            $session = $null
+            if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+                $session = Read-Json $statePath
+            }
+            $active = $false
+            if ($session -and $session.status -eq 'RUNNING') {
+                $owner = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$session.runner_pid)
+                $active = ($null -ne $owner -and $owner.CommandLine -match 'run_attachments_only\.ps1')
+            }
+            Clear-Host
+            Write-Host '=== WORKMIND: ОБРАБОТКА ВЛОЖЕНИЙ ==='
+            Write-Host (Get-Date -Format 'dd.MM.yyyy HH:mm:ss')
+            Write-Host ('Всего заданий очереди:            {0:N0}' -f $queue.total)
+            Write-Host ('Завершено заданий:                 {0:N0}' -f $queue.completed)
+            Write-Host ('Ожидают:                           {0:N0}' -f $queue.pending)
+            Write-Host ('В обработке:                       {0:N0}' -f $queue.processing)
+            Write-Host ('Ошибочные задания:                 {0:N0}' -f $queue.error)
+            Write-Host ('Другие статусы:                    {0:N0}' -f $queue.other)
+            if ($queue.total -gt 0) {
+                Write-Host ('Прогресс очереди:                  {0:N2}%' -f (100.0*$queue.completed/$queue.total))
+            }
+            Write-Host 'Завершенное задание не обязательно означает индексирование текста.'
+            if ($session) {
+                $statusNames = @{
+                    RUNNING='работает'; PAUSED='приостановлено';
+                    FAILED='требуется проверка'; QUEUE_DRAINED='очередь завершена, требуется итоговая приемка'
+                }
+                $label = $statusNames[[string]$session.status]
+                if (-not $label) { $label = [string]$session.status }
+                if ($session.status -eq 'RUNNING' -and -not $active) {
+                    $label = 'нет управляющего процесса, сохраненный статус устарел'
+                }
+                Write-Host ''
+                Write-Host ('Сеанс: ' + $label)
+                Write-Host ('Проход: ' + $session.pass)
+                $advanced = [long]$queue.completed - [long]$session.baseline_completed
+                if ($advanced -ge 0 -and $queue.total -eq $session.baseline_total) {
+                    Write-Host ('Завершено за этот сеанс:           {0:N0}' -f $advanced)
+                    $elapsed = ([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($session.started_utc)).TotalSeconds
+                    if ($active -and $elapsed -ge 900 -and $advanced -ge 200) {
+                        $remaining = $queue.pending + $queue.processing
+                        $rate = $advanced / $elapsed
+                        Write-Host ('Средняя скорость:                 {0:N2} влож./мин.' -f ($rate*60))
+                        Write-Host ('Осталось по средней скорости:     ' + (Format-Duration ($remaining/$rate)))
+                    } elseif ($active) {
+                        Write-Host 'Оценка срока: накапливается статистика (15 минут и 200 заданий).'
+                    }
+                } else {
+                    Write-Host 'Состав очереди изменился; оценка срока недоступна.'
+                }
+                if ($active -and $session.pass_started_utc -and (Test-Path -LiteralPath $cfg.worker_status)) {
+                    $worker = Read-Json $cfg.worker_status
+                    if ($worker.started_at -and
+                        [DateTimeOffset]::Parse($worker.started_at) -ge [DateTimeOffset]::Parse($session.pass_started_utc).AddSeconds(-1)) {
+                        Write-Host ('Текущий проход: завершено ' + $worker.totals.completed + ', чанков ' + $worker.totals.chunks + ', ошибок ' + $worker.totals.failed)
+                        Write-Host ('Последний пакет: ' + ([DateTimeOffset]::Parse($worker.updated_at).LocalDateTime.ToString('dd.MM.yyyy HH:mm:ss')))
+                    }
+                }
+                if ($session.message) { Write-Host ('Сообщение: ' + $session.message) }
+                Write-Host ('Журнал: ' + $session.logs)
+            }
+            try {
+                $health = Read-Embedding
+                $cache = $health.result_cache
+                if ($null -ne $cache -and $cache.requested_texts -gt 0) {
+                    Write-Host ''
+                    Write-Host ('Кеш модели за время работы сервиса: {0:N2}% повторов' -f (100.0*$cache.reused_texts/$cache.requested_texts))
+                    Write-Host ('Вычислено: {0:N0}; повторно использовано: {1:N0}; вытеснено: {2:N0}' -f $cache.computed_texts,$cache.reused_texts,$cache.evictions)
+                    Write-Host ('Оценка RAM кеша: {0:N1} / {1:N0} МиБ' -f ($cache.estimated_bytes/1MB),($cache.max_bytes/1MB))
+                } else {
+                    Write-Host 'Кеш: статистика временно недоступна.'
+                }
+            } catch {
+                Write-Host 'Сервис эмбеддингов: не удалось прочитать статистику.'
+            }
+            Write-Host ''
+            Write-Host ('Свободно на {0}: {1:N2} ГиБ; на {2}: {3:N2} ГиБ' -f $DataDrive,$space.data_gib,$systemDrive,$space.system_gib)
+            if (Test-Path -LiteralPath $stopPath) { Write-Host 'Запрошена остановка после текущего прохода.' }
+        } catch {
+            Write-Host ('Не удалось обновить мониторинг: ' + $_.Exception.Message) -ForegroundColor Yellow
+        }
+        Start-Sleep -Seconds $RefreshSeconds
+    }
+}
+
+if ($Mode -eq 'Watch') {
+    Watch-Session
+    return
+}
+if ($Mode -eq 'Stop') {
+    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) { throw 'Нет состояния управляющего процесса.' }
+    $session = Read-Json $statePath
+    $owner = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$session.runner_pid)
+    if ($session.status -ne 'RUNNING' -or -not $owner -or $owner.CommandLine -notmatch 'run_attachments_only\.ps1') {
+        throw 'Нет активного управляющего процесса.'
+    }
+    New-Item -ItemType File -Path $stopPath -Force | Out-Null
+    Write-Host 'Остановка запрошена. Текущий проход завершится штатно.'
+    return
+}
+
+$mutex = New-Object System.Threading.Mutex($false, 'Local\WorkMindHistoryAutoRunner')
+$locked = $false
+try {
+    try { $locked = $mutex.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'Другой управляющий процесс уже запущен.' }
+    Assert-Idle
+
+    # Resolve junctions and verify actual destinations before any write.
+    foreach ($name in @('home','run','logs','text')) {
+        $actual = [string]$cfg.$name
+        Write-Host ($name + ': ' + $actual)
+        if (-not $actual.StartsWith(($DataDrive + ':\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw ('Каталог ' + $name + ' находится не на ожидаемом диске ' + $DataDrive + ':')
+        }
+    }
+
+    if (-not $VerifiedBackupPath) { throw 'Укажите путь уже проверенной полной резервной копии.' }
+    $backup = (Resolve-Path -LiteralPath $VerifiedBackupPath).Path
+    $manifest = Read-Json (Join-Path $backup 'manifest.json')
+    if ($manifest.qdrant.status -ne 'ok' -or -not $manifest.qdrant.snapshot_file -or
+        -not $manifest.qdrant.snapshot_sha256 -or -not $manifest.postgres.dump_file -or
+        -not (Test-Path -LiteralPath (Join-Path $backup $manifest.postgres.dump_file) -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $backup 'cas\objects') -PathType Container)) {
+        throw 'Манифест не подтверждает наличие всех компонентов полной копии.'
+    }
+    $snapshot = Get-Item -LiteralPath (Join-Path $backup $manifest.qdrant.snapshot_file)
+    if ($snapshot.Length -ne [long]$manifest.qdrant.snapshot_size) { throw 'Размер резервного снимка Qdrant не совпадает.' }
+
+    Assert-Space
+    Assert-Embedding
+    $queue = Read-Queue
+    Assert-Queue $queue
+    Check-Index
+    if (Test-Path -LiteralPath $stopPath) {
+        if (-not $Resume) { throw 'Есть запрос остановки. Для осознанного продолжения укажите -Resume.' }
+        Remove-Item -LiteralPath $stopPath
+    }
+    $sessionDir = Join-Path $cfg.logs ('attachments-only-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $PID)
+    New-Item -ItemType Directory -Path $sessionDir | Out-Null
+    $summaryPath = Join-Path $sessionDir 'summary.log'
+    $state = [ordered]@{
+        version=1; status='RUNNING'; runner_pid=$PID; worker_pid=$null;
+        started_utc=[DateTimeOffset]::UtcNow.ToString('o'); updated_utc=$null;
+        baseline_total=[long]$queue.total; baseline_completed=[long]$queue.completed;
+        pass=0; pass_started_utc=$null; logs=$sessionDir; message='';
+    }
+    Save-State
+    Log ('Начата обработка вложений. Ожидают: ' + $queue.pending)
+    $lastCheck = [long]$queue.completed
+    while ($queue.pending -gt 0) {
+        if (Test-Path -LiteralPath $stopPath) { break }
+        Assert-Idle
+        Assert-Space
+        Assert-Embedding
+        if ($queue.ready -eq 0) { throw 'Остались только задания, отложенные на будущее.' }
+        $before = $queue
+        $state.pass = [int]$state.pass + 1
+        $passStarted = [DateTimeOffset]::UtcNow
+        $state.pass_started_utc = $passStarted.ToString('o')
+        $state.worker_pid = $null
+        Save-State
+        $label = 'pass-' + $state.pass
+        Log ('Проход ' + $state.pass + ', осталось ' + $queue.pending)
+        $child = Start-Process -FilePath $python -ArgumentList @('-u','-m','apps.attachment_processor.main','--batch-size',[string]$BatchSize,'--until-empty','--max-batches',[string]$BatchesPerPass) -WorkingDirectory $ProjectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $sessionDir ($label + '.stdout.log')) -RedirectStandardError (Join-Path $sessionDir ($label + '.stderr.log')) -PassThru
+        $state.worker_pid = $child.Id
+        Save-State
+        # Do not terminate an in-flight batch. A low-space condition requests
+        # a pause at the next pass boundary, not an unsafe forced shutdown.
+        while (-not $child.WaitForExit(10000)) {
+            $space = Read-Space
+            if (-not $space.ok -and -not (Test-Path -LiteralPath $stopPath)) {
+                New-Item -ItemType File -Path $stopPath -Force | Out-Null
+                Log 'Запрошена пауза: свободное место ниже порога.'
+            }
+        }
+        $child.Refresh()
+        $exitCode = $child.ExitCode
+        $child.Dispose()
+        $state.worker_pid = $null
+        if ($exitCode -notin @(0,2)) { throw ('Аварийный код обработчика: ' + $exitCode) }
+
+        $worker = Read-Json $cfg.worker_status
+        if (-not $worker.started_at -or [DateTimeOffset]::Parse($worker.started_at) -lt $passStarted.AddSeconds(-1) -or
+            ($exitCode -eq 2 -and $worker.totals.batches -ne $BatchesPerPass) -or
+            ($exitCode -eq 0 -and $worker.last_batch.claimed -ne 0)) {
+            throw 'Статус обработчика устарел или не соответствует текущему проходу.'
+        }
+        $queue = Read-Queue
+        Assert-Queue $queue
+        $advanced = [long]$queue.completed - [long]$before.completed
+        if ($worker.totals.failed -ne 0 -or $queue.total -ne $before.total -or
+            $advanced -ne [long]$worker.totals.completed -or
+            ($before.pending - $queue.pending) -ne $advanced -or
+            ($advanced -le 0 -and $queue.pending -gt 0)) {
+            throw 'Ошибки или несогласованный прогресс прохода. Автоматический повтор не выполняется.'
+        }
+        Log ('Завершено за проход: ' + $advanced + ', чанков: ' + $worker.totals.chunks + ', осталось: ' + $queue.pending)
+        Save-State
+        if (($queue.completed - $lastCheck) -ge $IndexCheckEvery) {
+            Check-Index
+            $lastCheck = [long]$queue.completed
+        }
+    }
+
+    Check-Index
+    $queue = Read-Queue
+    Assert-Queue $queue
+    if ($queue.pending -eq 0) {
+        $state.status = 'QUEUE_DRAINED'
+        $state.message = 'Очередь заданий пуста. Необходимо разобрать статусы вложений, проверить поиск и выполнить итоговое резервное копирование.'
+        Log ('Статусы вложений: ' + ((Read-AttachmentStates) | ConvertTo-Json -Compress))
+    } else {
+        $state.status = 'PAUSED'
+        $state.message = 'Штатная пауза. Для продолжения после проверки укажите -Resume.'
+    }
+    Save-State
+    Log $state.message
+} catch {
+    if ($state) {
+        $state.status = 'FAILED'
+        $state.message = $_.Exception.Message
+        try { Save-State } catch { Write-Warning $_.Exception.Message }
+    }
+    Log ('Остановка: ' + $_.Exception.Message)
+    throw
+} finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}
