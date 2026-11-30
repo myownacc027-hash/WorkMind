@@ -345,6 +345,28 @@ def _cell_text(value: Any) -> str:
     return str(value).strip()
 
 
+def _xlsx_row_values(row: tuple[Any, ...] | list[Any]) -> list[str]:
+    """Trim empty padding without changing openpyxl's worksheet bounds.
+
+    Read-only worksheets may emit millions of all-None rows because of
+    formatting or sparse coordinates. Avoid a Python call and allocation
+    for every padded cell. Preserve internal empty cells, zero, False,
+    dates, formulas, and the original normalization of non-None values.
+    """
+    if not row or row.count(None) == len(row):
+        return []
+    end = len(row)
+    while end and row[end - 1] is None:
+        end -= 1
+    values = [
+        _cell_text(value) if value is not None else ""
+        for value in row[:end]
+    ]
+    while values and not values[-1]:
+        values.pop()
+    return values
+
+
 def _resolve_relationship_target(
     base_directory: str,
     target: str,
@@ -667,12 +689,7 @@ def _extract_xlsx(path: Path, max_chars: int) -> ExtractionResult:
                             worksheet.iter_rows(values_only=True),
                             start=1,
                         ):
-                            values = [
-                                _cell_text(value)
-                                for value in row
-                            ]
-                            while values and not values[-1]:
-                                values.pop()
+                            values = _xlsx_row_values(row)
                             if not any(values):
                                 continue
                             rows_seen += 1
