@@ -207,8 +207,10 @@ function Invoke-Child {
         $proc.WaitForExit()
         $exitCode = $proc.ExitCode
         if ($null -eq $exitCode) { throw 'Не удалось получить код завершения Python.' }
-        $outTask.GetAwaiter().GetResult()
-        $errTask.GetAwaiter().GetResult()
+        # PS 5.1 can expose Task<VoidTaskResult> results on the success stream.
+        # Suppress them explicitly: this function returns exactly one exit code.
+        [void]$outTask.GetAwaiter().GetResult()
+        [void]$errTask.GetAwaiter().GetResult()
         if ($monitorFailure) { throw ('Сбой мониторинга в завершившемся проходе: ' + $monitorFailure) }
         return [int]$exitCode
     } finally {
@@ -228,8 +230,8 @@ function Probe-Child {
         $outFile = Join-Path $probeDir ("$expected.stdout.log")
         $errFile = Join-Path $probeDir ("$expected.stderr.log")
         $argsLine = '-u -c "import sys; print(''stdout-ok''); print(''stderr-ok'', file=sys.stderr); sys.exit(' + $expected + ')"'
-        $actual = Invoke-Child -Arguments $argsLine -StdoutPath $outFile -StderrPath $errFile
-        if ($actual -ne $expected -or
+        $actual = @(Invoke-Child -Arguments $argsLine -StdoutPath $outFile -StderrPath $errFile)
+        if ($actual.Count -ne 1 -or $actual[0] -isnot [int] -or $actual[0] -ne $expected -or
             (Get-Content -LiteralPath $outFile -Raw).Trim() -ne 'stdout-ok' -or
             (Get-Content -LiteralPath $errFile -Raw).Trim() -ne 'stderr-ok') {
             throw ('Проверка запуска процесса не пройдена: ожидался код ' + $expected + ', получен ' + $actual)
@@ -429,8 +431,12 @@ try {
         $label = 'pass-' + $state.pass
         Log ('Проход ' + $state.pass + ', осталось ' + $queue.pending)
         $argsLine = '-u -m apps.attachment_processor.main --batch-size ' + $BatchSize + ' --until-empty --max-batches ' + $BatchesPerPass
-        $exitCode = Invoke-Child -Arguments $argsLine -StdoutPath (Join-Path $sessionDir ($label + '.stdout.log')) -StderrPath (Join-Path $sessionDir ($label + '.stderr.log')) -TrackPass
+        $childResult = @(Invoke-Child -Arguments $argsLine -StdoutPath (Join-Path $sessionDir ($label + '.stdout.log')) -StderrPath (Join-Path $sessionDir ($label + '.stderr.log')) -TrackPass)
         $state.worker_pid = $null
+        if ($childResult.Count -ne 1 -or $childResult[0] -isnot [int]) {
+            throw 'Нарушен контракт запуска: ожидался единственный целочисленный код завершения.'
+        }
+        $exitCode = $childResult[0]
         Log ('Код завершения Python: ' + $exitCode)
         if ($exitCode -notin @(0,2)) { throw ('Аварийный код обработчика: ' + $exitCode) }
 
