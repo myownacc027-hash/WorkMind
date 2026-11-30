@@ -17,6 +17,7 @@ from starlette.routing import Route
 from packages.common.config import get_settings
 from packages.processing.embeddings import (
     embed_texts_local,
+    embedding_result_cache_status,
     warm_local_model,
 )
 
@@ -51,6 +52,8 @@ def _state_snapshot() -> dict[str, Any]:
             "uptime_seconds": round(time.time() - _started_at, 1),
         }
     )
+    if getattr(settings, "embedding_result_cache_mib", 0):
+        value["result_cache"] = embedding_result_cache_status()
     return value
 
 
