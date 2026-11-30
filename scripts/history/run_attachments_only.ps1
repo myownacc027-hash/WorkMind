@@ -34,7 +34,9 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 
 $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
 $env:EMBEDDING_SERVICE_FALLBACK_LOCAL = 'false'
-$settingsCode = 'import json; from packages.common.config import Settings; s=Settings(); print(json.dumps({"home":str(s.workmind_home.resolve()),"run":str(s.run_dir.resolve()),"logs":str(s.logs_dir.resolve()),"text":str(s.attachment_text_dir.resolve()),"worker_status":str(s.attachment_worker_status_file.resolve()),"model":s.embedding_model,"embed_url":s.embedding_service_url,"embed_enabled":s.embedding_service_enabled}))'
+# Windows PowerShell 5.1 strips embedded double quotes in native arguments.
+# Python keyword arguments avoid nested quotes in the -c argument.
+$settingsCode = 'import json; from packages.common.config import Settings; s=Settings(); print(json.dumps(dict(home=str(s.workmind_home.resolve()),run=str(s.run_dir.resolve()),logs=str(s.logs_dir.resolve()),text=str(s.attachment_text_dir.resolve()),worker_status=str(s.attachment_worker_status_file.resolve()),model=s.embedding_model,embed_url=s.embedding_service_url,embed_enabled=s.embedding_service_enabled)))'
 $settingsOutput = & $python -c $settingsCode | Out-String
 if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать настройки WorkMind.' }
 $cfg = $settingsOutput | ConvertFrom-Json
