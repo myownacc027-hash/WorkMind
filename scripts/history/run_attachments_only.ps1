@@ -2,7 +2,7 @@
 # No history import, reindex, reset, snapshot deletion or DB repair.
 [CmdletBinding()]
 param(
-    [ValidateSet('Run','Watch','Stop')]
+    [ValidateSet('Run','Watch','Stop','Probe')]
     [string] $Mode = 'Run',
     [string] $ProjectRoot = (Get-Location).Path,
     [string] $VerifiedBackupPath = '',
@@ -151,6 +151,94 @@ function Assert-Embedding {
     }
 }
 
+# Own the original process handle throughout execution. Do not refresh
+# a Process returned by Start-Process after termination: on PS 5.1 its
+# ExitCode can be null when the process has already disappeared.
+function Invoke-Child {
+    param(
+        [Parameter(Mandatory=$true)] [string] $Arguments,
+        [Parameter(Mandatory=$true)] [string] $StdoutPath,
+        [Parameter(Mandatory=$true)] [string] $StderrPath,
+        [switch] $TrackPass
+    )
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $python
+    $info.Arguments = $Arguments
+    $info.WorkingDirectory = $ProjectRoot
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $info
+    $stdout = $null
+    $stderr = $null
+    $started = $false
+    $monitorFailure = $null
+    try {
+        $stdout = [System.IO.File]::Open($StdoutPath, 'CreateNew', 'Write', 'Read')
+        $stderr = [System.IO.File]::Open($StderrPath, 'CreateNew', 'Write', 'Read')
+        $started = $proc.Start()
+        if (-not $started) { throw 'Не удалось запустить процесс Python.' }
+        # The Process owns this handle; keep it open until ExitCode is read.
+        $null = $proc.Handle
+        # Drain both pipes concurrently. Copy bytes to preserve UTF-8 logs.
+        $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $errTask = $proc.StandardError.BaseStream.CopyToAsync($stderr)
+        if ($TrackPass) {
+            $state.worker_pid = $proc.Id
+            try { Save-State } catch { $monitorFailure = $_.Exception.Message }
+        }
+        while (-not $proc.WaitForExit(10000)) {
+            if ($TrackPass -and -not $monitorFailure) {
+                try {
+                    $space = Read-Space
+                    if (-not $space.ok -and -not (Test-Path -LiteralPath $stopPath)) {
+                        New-Item -ItemType File -Path $stopPath -Force | Out-Null
+                        Log 'Запрошена пауза: свободное место ниже порога.'
+                    }
+                } catch {
+                    # Never abort a running writer because monitoring failed.
+                    # Fail closed after it finishes.
+                    $monitorFailure = $_.Exception.Message
+                }
+            }
+        }
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+        if ($null -eq $exitCode) { throw 'Не удалось получить код завершения Python.' }
+        $outTask.GetAwaiter().GetResult()
+        $errTask.GetAwaiter().GetResult()
+        if ($monitorFailure) { throw ('Сбой мониторинга в завершившемся проходе: ' + $monitorFailure) }
+        return [int]$exitCode
+    } finally {
+        # The runner must not kill the worker or release its mutex while
+        # an already started database writer is still running.
+        if ($started) { $proc.WaitForExit() }
+        if ($stdout) { $stdout.Dispose() }
+        if ($stderr) { $stderr.Dispose() }
+        $proc.Dispose()
+    }
+}
+
+function Probe-Child {
+    $probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('workmind-exit-probe-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $probeDir | Out-Null
+    foreach ($expected in @(0,2,7)) {
+        $outFile = Join-Path $probeDir ("$expected.stdout.log")
+        $errFile = Join-Path $probeDir ("$expected.stderr.log")
+        $argsLine = '-u -c "import sys; print(''stdout-ok''); print(''stderr-ok'', file=sys.stderr); sys.exit(' + $expected + ')"'
+        $actual = Invoke-Child -Arguments $argsLine -StdoutPath $outFile -StderrPath $errFile
+        if ($actual -ne $expected -or
+            (Get-Content -LiteralPath $outFile -Raw).Trim() -ne 'stdout-ok' -or
+            (Get-Content -LiteralPath $errFile -Raw).Trim() -ne 'stderr-ok') {
+            throw ('Проверка запуска процесса не пройдена: ожидался код ' + $expected + ', получен ' + $actual)
+        }
+        Write-Host ('Проверка процесса: код ' + $actual + ', stdout/stderr OK.')
+    }
+    Write-Host ('PROCESS PROBE: PASS; logs=' + $probeDir)
+}
+
 function Check-Index {
     $output = & (Join-Path $exeDir 'workmind-index-admin.exe') check | Out-String
     if ($LASTEXITCODE -ne 0) { throw ('Проверка индекса не пройдена: ' + $output) }
@@ -254,6 +342,11 @@ function Watch-Session {
     }
 }
 
+if ($Mode -eq 'Probe') {
+    Probe-Child
+    return
+}
+
 if ($Mode -eq 'Watch') {
     Watch-Session
     return
@@ -304,6 +397,7 @@ try {
     $queue = Read-Queue
     Assert-Queue $queue
     Check-Index
+    Probe-Child
     if (Test-Path -LiteralPath $stopPath) {
         if (-not $Resume) { throw 'Есть запрос остановки. Для осознанного продолжения укажите -Resume.' }
         Remove-Item -LiteralPath $stopPath
@@ -334,22 +428,10 @@ try {
         Save-State
         $label = 'pass-' + $state.pass
         Log ('Проход ' + $state.pass + ', осталось ' + $queue.pending)
-        $child = Start-Process -FilePath $python -ArgumentList @('-u','-m','apps.attachment_processor.main','--batch-size',[string]$BatchSize,'--until-empty','--max-batches',[string]$BatchesPerPass) -WorkingDirectory $ProjectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $sessionDir ($label + '.stdout.log')) -RedirectStandardError (Join-Path $sessionDir ($label + '.stderr.log')) -PassThru
-        $state.worker_pid = $child.Id
-        Save-State
-        # Do not terminate an in-flight batch. A low-space condition requests
-        # a pause at the next pass boundary, not an unsafe forced shutdown.
-        while (-not $child.WaitForExit(10000)) {
-            $space = Read-Space
-            if (-not $space.ok -and -not (Test-Path -LiteralPath $stopPath)) {
-                New-Item -ItemType File -Path $stopPath -Force | Out-Null
-                Log 'Запрошена пауза: свободное место ниже порога.'
-            }
-        }
-        $child.Refresh()
-        $exitCode = $child.ExitCode
-        $child.Dispose()
+        $argsLine = '-u -m apps.attachment_processor.main --batch-size ' + $BatchSize + ' --until-empty --max-batches ' + $BatchesPerPass
+        $exitCode = Invoke-Child -Arguments $argsLine -StdoutPath (Join-Path $sessionDir ($label + '.stdout.log')) -StderrPath (Join-Path $sessionDir ($label + '.stderr.log')) -TrackPass
         $state.worker_pid = $null
+        Log ('Код завершения Python: ' + $exitCode)
         if ($exitCode -notin @(0,2)) { throw ('Аварийный код обработчика: ' + $exitCode) }
 
         $worker = Read-Json $cfg.worker_status
