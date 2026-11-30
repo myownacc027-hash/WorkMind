@@ -64,7 +64,7 @@ function Save-State {
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         try {
             if ([System.IO.File]::Exists($statePath)) {
-                [System.IO.File]::Replace($tempPath, $statePath, $null)
+                [System.IO.File]::Replace($tempPath, $statePath, ($statePath + '.previous'))
             } else {
                 [System.IO.File]::Move($tempPath, $statePath)
             }
