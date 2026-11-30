@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,14 +28,15 @@ def select_files(*, limit: int, offset: int) -> list[tuple[Path | None, str]]:
     extensions = {".xlsx", ".xlsm"} & settings.attachment_supported_extensions
     if not extensions:
         raise RuntimeError("No XLSX/XLSM formats enabled.")
-    # Use the same queue order, with a stable tie breaker. Do not select
-    # unsupported formats or claim jobs. Ignore duplicate jobs for a file.
+    # Use attachment creation order with a stable tie breaker. Do not
+    # select unsupported formats or claim jobs. Ignore duplicate jobs.
     pending = (
         select(ProcessingJob.source_id)
         .where(
             ProcessingJob.job_type == "index_attachment",
             ProcessingJob.source_type == "attachment",
             ProcessingJob.status == "pending",
+            ProcessingJob.available_at <= datetime.now(UTC),
         )
         .correlate(Attachment)
         .where(ProcessingJob.source_id == Attachment.id)
@@ -65,14 +67,15 @@ def extract_variant(
     filename: str,
     *,
     settings,
-    keep_links: bool,
+    keep_links: bool | None,
     reset_dimensions: bool,
 ):
     original = attachments.load_workbook
     sheets: list[dict] = []
 
     def loader(*args, **kwargs):
-        kwargs["keep_links"] = keep_links
+        if keep_links is not None:
+            kwargs["keep_links"] = keep_links
         workbook = original(*args, **kwargs)
         try:
             for sheet in workbook.worksheets:
@@ -114,7 +117,7 @@ def main() -> None:
     if not inputs:
         raise RuntimeError("No pending spreadsheets in the selected sample.")
     modes = [
-        ("baseline", True, False),
+        ("baseline", None, False),
         ("without_external_links", False, False),
         ("without_external_links_reset_dimensions", False, True),
     ]
@@ -133,7 +136,7 @@ def main() -> None:
             "size_bytes": path.stat().st_size,
         }), flush=True)
         reference, seconds, cpu, sheets = extract_variant(
-            path, filename, settings=settings, keep_links=True, reset_dimensions=False,
+            path, filename, settings=settings, keep_links=None, reset_dimensions=False,
         )
         # Fallback and non-extracted statuses do not establish that an
         # alternative reader is equivalent for real openpyxl text.
