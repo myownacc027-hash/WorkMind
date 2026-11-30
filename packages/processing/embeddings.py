@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -10,6 +11,7 @@ from functools import lru_cache
 from typing import Any
 
 from packages.common.config import get_settings
+from packages.processing.embedding_result_cache import ExactEmbeddingCache
 
 
 class EmbeddingDependencyError(RuntimeError):
@@ -44,6 +46,37 @@ def _load_model(model_name: str, cache_dir: str):
         )
 
 
+_result_cache_guard = threading.Lock()
+_result_cache_model: Any = None
+_result_cache: ExactEmbeddingCache | None = None
+
+
+def _cache_for_model(model: Any, capacity_mib: int) -> ExactEmbeddingCache | None:
+    """Discard cached results if the actual loaded model or budget changes."""
+    global _result_cache_model, _result_cache
+    with _result_cache_guard:
+        if capacity_mib <= 0:
+            _result_cache = None
+            _result_cache_model = None
+            return None
+        capacity_bytes = capacity_mib * 1024 * 1024
+        if (
+            _result_cache is None
+            or _result_cache_model is not model
+            or _result_cache.max_bytes != capacity_bytes
+        ):
+            _result_cache = ExactEmbeddingCache(capacity_bytes)
+            _result_cache_model = model
+        return _result_cache
+
+
+def embedding_result_cache_status() -> dict[str, int] | None:
+    # Do not delay service health checks behind long embedding inference.
+    with _result_cache_guard:
+        cache = _result_cache
+    return cache.stats(blocking=False) if cache is not None else None
+
+
 def embed_texts_local(texts: Iterable[str]) -> list[list[float]]:
     values = list(texts)
     if not values:
@@ -54,7 +87,11 @@ def embed_texts_local(texts: Iterable[str]) -> list[list[float]]:
         settings.embedding_model,
         str(settings.embedding_cache_dir),
     )
-    return [vector.tolist() for vector in model.embed(values)]
+    def infer(batch: list[str]) -> list[list[float]]:
+        return [vector.tolist() for vector in model.embed(batch)]
+
+    cache = _cache_for_model(model, getattr(settings, "embedding_result_cache_mib", 0))
+    return cache.embed(values, infer) if cache is not None else infer(values)
 
 
 def warm_local_model() -> dict[str, Any]:
