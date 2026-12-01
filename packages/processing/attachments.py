@@ -7,7 +7,7 @@ import posixpath
 import re
 import warnings
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,37 @@ TEXT_EXTENSIONS = {
     ".htm",
     ".log",
 }
+
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _repair_unicode(value: str) -> str:
+    """Preserve valid text, join UTF-16 surrogate pairs, replace lone units.
+
+    Some binary document parsers can return unpaired surrogates or explicit
+    UTF-16 pairs in Python strings. Neither can be written as strict UTF-8
+    or stored in PostgreSQL. Do not silently drop readable characters.
+    """
+    if _SURROGATE.search(value):
+        value = value.encode("utf-16-le", errors="surrogatepass").decode(
+            "utf-16-le", errors="replace"
+        )
+    return value.replace("\x00", "\ufffd")
+
+
+def _safe_extraction_result(result: ExtractionResult) -> ExtractionResult:
+    # Preserve the extraction method/status and all existing metadata.
+    # Sanitize once at the common boundary, including legacy and fallback
+    # readers, before saving text, chunking, hashing or embedding it.
+    text = _repair_unicode(result.text)
+    error = _repair_unicode(result.error) if result.error is not None else None
+    if text == result.text and error == result.error:
+        return result
+    metadata = dict(result.metadata)
+    if text != result.text:
+        metadata["unicode_repaired"] = True
+    return replace(result, text=text, error=error, metadata=metadata)
 
 
 def _normalize(value: str) -> str:
@@ -866,7 +897,7 @@ def _extract_text_file(
     )
 
 
-def extract_attachment(
+def _extract_attachment_raw(
     path: Path,
     *,
     max_bytes: int,
@@ -940,7 +971,7 @@ def extract_attachment(
             )
     except Exception as exc:
         raise AttachmentExtractionError(
-            f"Could not extract {display_name}: {exc}"
+            _repair_unicode(f"Could not extract {display_name}: {exc}")
         ) from exc
 
     return ExtractionResult(
@@ -949,6 +980,26 @@ def extract_attachment(
         method=None,
         metadata={"extension": extension},
         error=f"Unsupported extension: {extension}",
+    )
+
+
+def extract_attachment(
+    path: Path,
+    *,
+    max_bytes: int,
+    max_chars: int,
+    supported_extensions: set[str],
+    filename_hint: str | None = None,
+) -> ExtractionResult:
+    """Extract text safe for UTF-8 persistence and downstream indexing."""
+    return _safe_extraction_result(
+        _extract_attachment_raw(
+            path,
+            max_bytes=max_bytes,
+            max_chars=max_chars,
+            supported_extensions=supported_extensions,
+            filename_hint=filename_hint,
+        )
     )
 
 
