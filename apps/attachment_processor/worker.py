@@ -7,7 +7,7 @@ import zipfile
 from datetime import UTC, datetime
 from itertools import islice
 from xml.etree import ElementTree
-from typing import Iterable, Iterator, TypeVar
+from typing import Callable, Iterable, Iterator, TypeVar
 
 import structlog
 from pypdf.errors import PdfReadError
@@ -149,6 +149,26 @@ def _payload(
     }
 
 
+def attachment_chunks(attachment, message, text: str, settings: Settings):
+    occurred_at = message.received_at or message.sent_at
+    document = build_attachment_document(
+        filename=attachment.filename,
+        subject=message.subject,
+        sender_name=message.sender_name,
+        sender_email=message.sender_email,
+        occurred_at=occurred_at.isoformat() if occurred_at else None,
+        extracted_text=text,
+    )
+    return chunk_text(
+        document, max_chars=settings.chunk_max_chars,
+        overlap_chars=settings.chunk_overlap_chars,
+    )
+
+
+def attachment_point_id(source_id: uuid.UUID, index: int) -> uuid.UUID:
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"workmind:attachment:{source_id}:{index}")
+
+
 def _terminal_job(
     job: ProcessingJob,
     attachment: Attachment,
@@ -180,7 +200,7 @@ def _process_claimed_batch(
     job_ids: list[uuid.UUID],
     settings: Settings,
     recovery_orphans: dict[str, dict] | None = None,
-    recovery_prepared=None,
+    recovery_prepared: Callable[[dict[str, dict]], None] | None = None,
 ) -> dict[str, int]:
     jobs = [
         session.get(ProcessingJob, job_id)
@@ -188,6 +208,9 @@ def _process_claimed_batch(
     ]
     if any(job is None or job.status != "processing" for job in jobs):
         raise AttachmentIntegrityError("Claimed attachment job is missing or changed")
+
+    if len({job.source_id for job in jobs}) != len(jobs):
+        raise AttachmentIntegrityError("Duplicate attachment sources in claimed batch")
 
     rows: list[DocumentChunk] = []
     row_contexts: list[tuple[Attachment, EmailMessage]] = []
@@ -292,24 +315,7 @@ def _process_claimed_batch(
             encoding="utf-8",
         )
 
-        occurred_at = message.received_at or message.sent_at
-        document = build_attachment_document(
-            filename=attachment.filename,
-            subject=message.subject,
-            sender_name=message.sender_name,
-            sender_email=message.sender_email,
-            occurred_at=(
-                occurred_at.isoformat()
-                if occurred_at
-                else None
-            ),
-            extracted_text=result.text,
-        )
-        chunks = chunk_text(
-            document,
-            max_chars=settings.chunk_max_chars,
-            overlap_chars=settings.chunk_overlap_chars,
-        )
+        chunks = attachment_chunks(attachment, message, result.text, settings)
 
         attachment.extracted_text_path = str(output_path)
         attachment.extraction_method = result.method
@@ -333,11 +339,7 @@ def _process_claimed_batch(
                 chunk_index=chunk.index,
                 text=chunk.text,
                 content_hash=chunk_hash,
-                qdrant_point_id=uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    "workmind:attachment:"
-                    f"{attachment.id}:{chunk.index}",
-                ),
+                qdrant_point_id=attachment_point_id(attachment.id, chunk.index),
                 embedding_model=settings.embedding_model,
                 embedding_status="processing",
                 metadata_json={
