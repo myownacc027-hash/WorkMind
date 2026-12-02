@@ -77,6 +77,7 @@ def verify_payloads(client, *, collection: str, expected: dict[str, dict]) -> No
     received = client.retrieve(
         collection_name=collection, ids=list(expected),
         with_payload=True, with_vectors=False,
+        timeout=WRITE_TIMEOUT_SECONDS,
     )
     actual = {str(point.id): point.payload for point in received}
     if set(actual) != set(expected) or any(
@@ -101,6 +102,7 @@ def upsert_exact(client, *, collection: str, point_ids, vectors, payloads) -> No
         lambda: client.upsert(
             collection_name=collection, points=points, wait=True,
             ordering=models.WriteOrdering.STRONG,
+            timeout=WRITE_TIMEOUT_SECONDS,
         ),
         point_ids=point_ids,
     )
@@ -120,6 +122,7 @@ def delete_exact(client, *, collection: str, point_ids) -> None:
         collection_name=collection,
         points_selector=models.PointIdsList(points=[str(point_id) for point_id in point_ids]),
         wait=True, ordering=models.WriteOrdering.STRONG,
+        timeout=WRITE_TIMEOUT_SECONDS,
     )
     if not _completed_update(result, action="delete"):
         raise QdrantWriteNotConfirmed("Delete did not complete")
