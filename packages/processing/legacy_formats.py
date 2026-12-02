@@ -348,7 +348,7 @@ def extract_vsdx(path: Path, max_chars: int) -> ExtractionResult:
                         break
                 if limited:
                     break
-    except (OSError, zipfile.BadZipFile, ET.ParseError, ValueError, KeyError) as exc:
+    except (zipfile.BadZipFile, ET.ParseError, ValueError, KeyError) as exc:
         return ExtractionResult(
             status="corrupt",
             text="",
