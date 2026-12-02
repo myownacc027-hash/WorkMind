@@ -5,12 +5,12 @@
 .DESCRIPTION
     Creates a self-contained, timestamped backup directory under BackupRoot.
     Disables the WorkMind Mail Sync scheduled task while backup runs,
-    and re-enables it unconditionally when done.
+    and re-enables it only after successful full backup and maintenance checks.
 
     The backup includes:
       - PostgreSQL dump (pg_dump -Fc) with SHA-256
       - CAS objects (C:\AIKnowledge\archive\objects) with SHA-256 verification
-      - Qdrant collection snapshot (if API is available)
+      - Verified Qdrant collection snapshot (required unless explicitly skipped)
       - manifest.json describing the backup
 
     IMPORTANT: If BackupRoot is on the same drive as WorkMind data (C:),
@@ -24,7 +24,7 @@
     Default: C:\AIKnowledge\workmind-backups
 
 .PARAMETER NoVerifyCas
-    Skip SHA-256 hash verification of CAS files after copy (faster, less safe).
+    Skip duplicate hashes during copy; final full CAS verification is mandatory.
 
 .PARAMETER SkipQdrant
     Skip Qdrant snapshot (use if Qdrant is down).
@@ -39,7 +39,11 @@
 param(
     [string] $BackupRoot = "C:\AIKnowledge\workmind-backups",
     [switch] $NoVerifyCas,
-    [switch] $SkipQdrant
+    [switch] $SkipQdrant,
+    [string] $DockerDataPath = $env:WORKMIND_DOCKER_DATA_PATH,
+    [ValidateRange(10,10000)] [int] $ReserveGB = 100,
+    [switch] $AutoRetention,
+    [string[]] $ProtectBackup = @()
 )
 
 Set-StrictMode -Version Latest
@@ -73,7 +77,10 @@ if ($BackupDrive -eq "C") {
 }
 
 # Build argument list
-$EngineArgs = @("--backup-root", $BackupRoot)
+$EngineArgs = @("--backup-root", $BackupRoot, "--reserve-gib", $ReserveGB)
+if ($DockerDataPath) { $EngineArgs += @("--docker-data-path", $DockerDataPath) }
+if ($AutoRetention) { $EngineArgs += "--auto-retention" }
+foreach ($name in $ProtectBackup) { $EngineArgs += @("--protect", $name) }
 if ($NoVerifyCas)  { $EngineArgs += "--no-verify-cas" }
 if ($SkipQdrant)   { $EngineArgs += "--skip-qdrant" }
 
@@ -92,6 +99,8 @@ $ExitCode = $LASTEXITCODE
 Write-Host ""
 if ($ExitCode -eq 0) {
     Write-Host "BACKUP SUCCEEDED" -ForegroundColor Green
+} elseif ($ExitCode -eq 2) {
+    Write-Warning "Backup verified; retention needs review. Scheduled sync remains disabled."
 } else {
     Write-Host "BACKUP FAILED (exit $ExitCode)" -ForegroundColor Red
 }
