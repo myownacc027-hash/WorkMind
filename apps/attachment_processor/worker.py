@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import uuid
+import zipfile
 from datetime import UTC, datetime
 from itertools import islice
-from pathlib import Path
+from xml.etree import ElementTree
 from typing import Iterable, Iterator, TypeVar
 
 import structlog
+from pypdf.errors import PdfReadError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -20,6 +23,7 @@ from packages.database.models import (
 )
 from packages.processing.attachments import (
     AttachmentExtractionError,
+    ExtractionResult,
     extract_attachment,
 )
 from packages.processing.chunking import (
@@ -33,6 +37,34 @@ from packages.storage import resolve_attachment_path
 
 logger = structlog.get_logger(__name__)
 T = TypeVar("T")
+
+
+class AttachmentIntegrityError(RuntimeError):
+    """Stop: source, queue, or index invariants are not satisfied."""
+
+
+_DOCUMENT_ERRORS = (PdfReadError, zipfile.BadZipFile, ElementTree.ParseError)
+_TERMINAL_RESULTS = {"unsupported", "protected", "too_large", "empty_no_text", "corrupt"}
+
+
+def _local_document_failure(exc: AttachmentExtractionError) -> bool:
+    # Only a positively identified parser failure, not a generic exception,
+    # an OS failure, a dependency problem, or a failed database operation.
+    return isinstance(exc.__cause__, _DOCUMENT_ERRORS)
+
+
+def _validate_vectors(rows, point_ids, vectors) -> None:
+    if len(rows) != len(point_ids) or len(rows) != len(vectors):
+        raise AttachmentIntegrityError("Chunk/vector/point counts differ")
+    if len(set(point_ids)) != len(point_ids):
+        raise AttachmentIntegrityError("Duplicate point IDs in attachment batch")
+    if vectors:
+        dimension = len(vectors[0])
+        if dimension <= 0 or any(
+            len(vector) != dimension or not all(math.isfinite(v) for v in vector)
+            for vector in vectors
+        ):
+            raise AttachmentIntegrityError("Invalid embedding vectors")
 
 
 def _batched(
@@ -146,7 +178,8 @@ def _process_claimed_batch(
         session.get(ProcessingJob, job_id)
         for job_id in job_ids
     ]
-    jobs = [job for job in jobs if job is not None]
+    if any(job is None or job.status != "processing" for job in jobs):
+        raise AttachmentIntegrityError("Claimed attachment job is missing or changed")
 
     rows: list[DocumentChunk] = []
     row_contexts: list[tuple[Attachment, EmailMessage]] = []
@@ -159,25 +192,11 @@ def _process_claimed_batch(
     for job in jobs:
         attachment = session.get(Attachment, job.source_id)
         if attachment is None:
-            job.status = "completed"
-            job.completed_at = datetime.now(UTC)
-            job.last_error = "Attachment row no longer exists."
-            job.locked_at = None
-            terminal_without_chunks += 1
-            continue
+            raise AttachmentIntegrityError(f"Attachment row missing: {job.source_id}")
 
         message = session.get(EmailMessage, attachment.message_id)
         if message is None:
-            _terminal_job(
-                job,
-                attachment,
-                status="missing_parent",
-                error="Parent email no longer exists.",
-                metadata={},
-                method=None,
-            )
-            terminal_without_chunks += 1
-            continue
+            raise AttachmentIntegrityError(f"Parent email missing: {attachment.id}")
 
         existing = list(
             session.scalars(
@@ -187,26 +206,13 @@ def _process_claimed_batch(
                 )
             )
         )
-        old_point_ids.extend(
-            chunk.qdrant_point_id
-            for chunk in existing
-            if chunk.qdrant_point_id
-        )
-        session.execute(
-            delete(DocumentChunk).where(
-                DocumentChunk.source_type == "attachment",
-                DocumentChunk.source_id == attachment.id,
-            )
-        )
-
-        resolved_path = resolve_attachment_path(
-            attachment
-        )
-        path = (
-            resolved_path
-            if resolved_path is not None
-            else Path("")
-        )
+        path = resolve_attachment_path(attachment)
+        if path is None or not path.is_file():
+            raise AttachmentIntegrityError(f"Archived attachment missing: {attachment.id}")
+        if attachment.stored_object is not None and (
+            path.stat().st_size != attachment.stored_object.size_bytes
+        ):
+            raise AttachmentIntegrityError(f"Archived attachment size mismatch: {attachment.id}")
         attachment.processing_status = "processing"
         attachment.last_error = None
 
@@ -221,24 +227,28 @@ def _process_claimed_batch(
                 filename_hint=attachment.filename,
             )
         except AttachmentExtractionError as exc:
-            failed_jobs += 1
-            attachment.processing_status = (
-                "error"
-                if job.attempts >= settings.worker_max_attempts
-                else "queued"
+            if existing or not _local_document_failure(exc):
+                raise
+            result = ExtractionResult(
+                status="corrupt",
+                text="",
+                method=None,
+                metadata={"parser_error": type(exc.__cause__).__name__},
+                error=str(exc),
             )
-            attachment.last_error = str(exc)
-            attachment.processed_at = datetime.now(UTC)
-            job.status = (
-                "error"
-                if job.attempts >= settings.worker_max_attempts
-                else "pending"
-            )
-            job.last_error = str(exc)
-            job.locked_at = None
-            continue
 
         if result.status != "extracted":
+            if existing or result.status not in _TERMINAL_RESULTS:
+                raise AttachmentIntegrityError(
+                    f"Cannot safely finalize attachment {attachment.id}: {result.status}"
+                )
+            if result.status == "corrupt":
+                logger.warning(
+                    "attachment_document_error",
+                    job_id=str(job.id),
+                    attachment_id=str(attachment.id),
+                    error=result.error,
+                )
             _terminal_job(
                 job,
                 attachment,
@@ -249,6 +259,18 @@ def _process_claimed_batch(
             )
             terminal_without_chunks += 1
             continue
+
+        # No old index is removed until extraction has succeeded.
+        old_point_ids.extend(
+            chunk.qdrant_point_id for chunk in existing if chunk.qdrant_point_id
+        )
+        if existing:
+            session.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.source_type == "attachment",
+                    DocumentChunk.source_id == attachment.id,
+                )
+            )
 
         output_path = (
             settings.attachment_text_dir
@@ -321,9 +343,7 @@ def _process_claimed_batch(
         successful_jobs.append((job, attachment))
 
     session.flush()
-    qdrant = get_qdrant_client()
-    delete_points(qdrant, old_point_ids)
-
+    # Complete inference before the first external index mutation.
     vectors: list[list[float]] = []
     for text_batch in _batched(
         [row.text for row in rows],
@@ -344,6 +364,18 @@ def _process_claimed_batch(
             strict=True,
         )
     ]
+    _validate_vectors(rows, point_ids, vectors)
+    if rows or old_point_ids:
+        qdrant = get_qdrant_client()
+        if not qdrant.collection_exists(settings.qdrant_collection):
+            if old_point_ids or session.scalar(
+                select(DocumentChunk.id)
+                .where(DocumentChunk.embedding_status == "indexed")
+                .limit(1)
+            ) is not None:
+                raise AttachmentIntegrityError("Existing Qdrant collection is missing")
+        delete_points(qdrant, old_point_ids)
+
     for start in range(0, len(rows), 512):
         end = start + 512
         upsert_chunks(
@@ -406,6 +438,19 @@ def run_attachment_batch(
     batch_size: int,
 ) -> dict[str, int]:
     with session_factory() as session:
+        unresolved = session.scalar(
+            select(ProcessingJob.id)
+            .where(
+                ProcessingJob.job_type == "index_attachment",
+                ProcessingJob.source_type == "attachment",
+                ProcessingJob.status.in_(("processing", "error")),
+            )
+            .limit(1)
+        )
+        if unresolved is not None:
+            raise AttachmentIntegrityError(
+                f"Unresolved attachment job requires review: {unresolved}"
+            )
         job_ids = _claim_jobs(
             session,
             batch_size=batch_size,
@@ -432,43 +477,13 @@ def run_attachment_batch(
             "claimed": len(job_ids),
             **result,
         }
-    except Exception as exc:
-        with session_factory() as session:
-            now = datetime.now(UTC)
-            for job_id in job_ids:
-                job = session.get(ProcessingJob, job_id)
-                if job is None:
-                    continue
-                job.status = (
-                    "error"
-                    if job.attempts >= settings.worker_max_attempts
-                    else "pending"
-                )
-                job.last_error = str(exc)
-                job.locked_at = None
-                attachment = session.get(
-                    Attachment,
-                    job.source_id,
-                )
-                if attachment is not None:
-                    attachment.processing_status = (
-                        "error"
-                        if job.status == "error"
-                        else "queued"
-                    )
-                    attachment.last_error = str(exc)
-                    attachment.processed_at = now
-            session.commit()
+    except Exception:
+        # A Qdrant mutation or PostgreSQL commit may already have taken
+        # effect. Never rewrite claims, retry the batch, or continue on
+        # an unknown outcome. Claims left in processing block resumption
+        # until an operator reconciles the affected IDs and both stores.
         logger.exception(
-            "attachment_batch_failed",
-            jobs=len(job_ids),
-            error=str(exc),
+            "attachment_batch_fatal",
+            job_ids=[str(job_id) for job_id in job_ids],
         )
-        return {
-            "claimed": len(job_ids),
-            "completed": 0,
-            "failed": len(job_ids),
-            "indexed": 0,
-            "terminal": 0,
-            "chunks": 0,
-        }
+        raise
