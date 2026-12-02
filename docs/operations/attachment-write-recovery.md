@@ -2,7 +2,7 @@
 
 ## Live retry boundary
 
-The attachment worker uses a 120-second Qdrant client timeout and at most
+The attachment worker uses a 120-second Qdrant client and per-request server timeout and at most
 two further attempts (delays 2 and 5 seconds) for an explicit transport
 failure or a server WAIT_TIMEOUT. A retry sends the identical point
 objects, including their IDs, vectors and payloads, within the original
@@ -35,7 +35,13 @@ SHA-256 matches, no existing PostgreSQL chunks for the sources, exact
 global count delta explained by the affected-source Qdrant points, no
 ID collisions, and exact match of each orphan's deterministic ID,
 source, chunk index, hash and text to fresh extraction. It refuses to
-reconcile previously indexed or reindexed attachments. Dry run prints
+reconcile previously indexed or reindexed attachments. Recovery uses
+bounded direct ID lookup and an independent exact count filtered by all
+affected source IDs, not an ordered scroll of the large collection.
+The exact count must equal the number of retrieved points: unexpected
+points outside the reconstructed ID set fail recovery. Each recovery
+read has an explicit 600-second server deadline. A count/read timeout
+is a failure, never an empty result or permission to apply. Dry run prints
 the plan, not corporate content, and performs no data writes.
 
 Only after a successful dry run, repeat with --apply. All checks run
