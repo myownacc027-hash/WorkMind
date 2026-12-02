@@ -207,6 +207,8 @@ def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra,
 def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool):
     settings = get_settings()
     configure_logging(settings.log_level)
+    marker = settings.run_dir / "attachment-recovery-in-progress.json"
+    require(not marker.exists(), "Unresolved recovery marker requires review")
     client = get_qdrant_client(timeout=WRITE_TIMEOUT_SECONDS)
     collection = settings.qdrant_collection
     try:
@@ -227,6 +229,10 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
                 json.dump({**plan, "created_at": datetime.now(UTC).isoformat()}, handle, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
+            with marker.open("x", encoding="utf-8") as handle:
+                json.dump({"audit": str(audit), "job_ids": sorted(map(str, job_ids))}, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
             print(f"Recovery audit: {audit}", flush=True)
 
             written = {}
@@ -237,11 +243,21 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
                         "Qdrant changed during recovery preparation")
                 written.update(payloads)
 
+            def check_before_commit(payloads):
+                require(payloads == written, "Recovery payload set changed")
+                require(affected_points(client, collection, source_ids, max_points=len(written)) == written,
+                        "Recovery source payload mismatch before commit")
+                require(client.count(collection_name=collection, exact=True).count == plan["expected_after"],
+                        "Qdrant count differs before commit")
+                require(indexed_count(session) == plan["expected_after"],
+                        "Uncommitted PostgreSQL count differs")
+
             # Existing claims are replayed in one transaction. No reset of
             # attempts/status and no delete of any existing Qdrant point.
             result = _process_claimed_batch(
                 session, job_ids=list(job_ids), settings=settings,
                 recovery_orphans=orphans, recovery_prepared=check_reconstructed,
+                recovery_written=check_before_commit,
             )
             require(result["completed"] == len(job_ids) and result["failed"] == 0,
                     "Unexpected recovery result")
@@ -277,6 +293,9 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
                   "completed_jobs": len(job_ids)}
         with (audit / "result.json").open("x", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        marker.unlink()
         print(json.dumps(report, indent=2), flush=True)
         print("RECOVERY VERIFIED", flush=True)
     finally:
