@@ -17,7 +17,7 @@
 9. [Role of Qdrant](#role-of-qdrant)
 10. [GitHub Is Not a Data Backup](#github-is-not-a-data-backup)
 11. [Backup Root and Disaster Recovery](#backup-root-and-disaster-recovery)
-12. [Retention Policy (Future)](#retention-policy-future)
+12. [Retention Policy (BACKUP-02)](#retention-policy-backup-02)
 13. [Script Reference](#script-reference)
 
 ---
@@ -51,7 +51,7 @@ WorkMindBackup-YYYYMMDD-HHMMSS/
   cas/
       objects/aa/bb/<sha256>   ← exact mirror of CAS object tree
   qdrant/
-      workmind_chunks-*.snapshot   ← Qdrant snapshot (if API available)
+      workmind_chunks-*.snapshot   ← verified Qdrant snapshot (full backups)
   metadata/
       git.txt              ← commit hash + tag at backup time
       alembic.txt          ← Alembic revision
@@ -87,6 +87,8 @@ The `manifest.json` records all sizes, SHA-256 checksums, and counts — you can
 
 ## Running a Backup
 
+For the new development branch set the verified host Docker data path before using the commands below (see BACKUP-02). The live release is not changed by this branch.
+
 ```powershell
 # Local recovery copy (same disk — OK for testing, NOT for disaster recovery)
 .\scripts\backup\backup_workmind.ps1 -BackupRoot "C:\AIKnowledge\workmind-backups"
@@ -97,7 +99,7 @@ The `manifest.json` records all sizes, SHA-256 checksums, and counts — you can
 # NAS
 .\scripts\backup\backup_workmind.ps1 -BackupRoot "\\NAS\Backups\WorkMind"
 
-# Skip Qdrant snapshot (faster, Qdrant is down)
+# Explicit rebuild-only backup (not a full snapshot)
 .\scripts\backup\backup_workmind.ps1 -BackupRoot "D:\WorkMindBackups" -SkipQdrant
 ```
 
@@ -106,9 +108,9 @@ The `manifest.json` records all sizes, SHA-256 checksums, and counts — you can
 2. Temporarily disables the scheduled task
 3. Runs `pg_dump -Fc` (PostgreSQL custom format)
 4. Copies all CAS objects with SHA-256 verification
-5. Creates a Qdrant collection snapshot (if API available)
+5. Creates and verifies a Qdrant snapshot (required for full backup)
 6. Writes `manifest.json` with checksums
-7. Re-enables the scheduled task (always — even if backup fails)
+7. Re-enables the task only after successful full backup and safety checks
 
 **Typical timing** (WorkMind 0.12.1 baseline):
 - PostgreSQL dump: ~1–2 min (584 MB compressed)
@@ -138,7 +140,7 @@ The `manifest.json` records all sizes, SHA-256 checksums, and counts — you can
 - All metadata files present
 - No `.partial` marker (backup completed)
 
-**Exit codes:** `0` = PASS, `1` = FAIL
+**Exit codes:** `0` = PASS, `1` = FAIL. Full backup verification is default; `-AllowRebuild` accepts explicitly skipped Qdrant.
 
 ---
 
@@ -274,7 +276,7 @@ Qdrant stores **embedding vectors** used for semantic search. It is a **derived 
 ```
 
 > [!NOTE]
-> The Qdrant snapshot in the backup is an **accelerator**, not a requirement.
+> Qdrant can be rebuilt from source data, but a full backup requires a verified snapshot; skipping it is an explicit rebuild-only mode.
 > PostgreSQL + CAS is the real source of truth.
 
 ---
@@ -321,28 +323,78 @@ Register-ScheduledTask -TaskName "WorkMind Daily Backup" -Action $action -Trigge
 
 ---
 
-## Retention Policy (BACKUP-02 — planned, NOT enabled)
+## Retention Policy (BACKUP-02)
 
-> [!IMPORTANT]
-> **Постоянное резервное копирование и ротация** отслеживаются в [issue #8](https://github.com/myownacc027-hash/WorkMind/issues/8). **Разовая очистка после пятилетнего импорта** — отдельная [issue #7](https://github.com/myownacc027-hash/WorkMind/issues/7) и [чек-лист](operations/post-import-cleanup.md). Эти задачи не заменяют одна другую.
->
-> **На 24.11.2026** автоматическая очистка ещё не реализована. Не удаляйте старые архивы автоматически и не устанавливайте расписание ротации до завершения тестов и явного включения.
+**Development/pilot only.** See issue #8. Do not deploy the branch, enable deletion
+or schedule it on the live installation before offline regression and isolated
+backup/restore acceptance. The one-time post-import cleanup in issue #7 is separate.
 
-### Целевая политика для рабочей версии
+### Backup format and completeness
 
-- При безопасном расписании создавать **полную согласованную резервную копию** PostgreSQL и CAS; по возможности включать Qdrant snapshot, чтобы не тратить время на повторную генерацию миллионов embeddings.
-- После успешной записи и **проверки новой копии** хранить две последние проверенные recovery points и одну последнюю месячную, если она не совпадает с ними. **Не более трёх обычных локальных полных архивов** в установившемся режиме; отдельно защищённые точечные копии до релиза/инцидента считать исключениями, но учитывать их размер и пересматривать срок защиты.
-- Перед очисткой сравнивать доступное место с заданными ограничениями и учитывать дополнительное место для создаваемой копии. Если достаточно места нет, не удалять последнюю проверенную копию ради создания следующей — остановить операцию и сообщить о проблеме.
-- Для каждой копии учитывать: timestamp, размер, manifest, результат проверки, флаг ручной защиты, тип (обычная/перед изменением), физическое место хранения.
-- Не использовать только возраст каталога как доказательство пригодности бэкапа. Незавершённые, повреждённые, непроверенные копии и посторонние каталоги не считать подходящей заменой предыдущей recovery point.
-- Выполнять очистку только в разрешённом backup root, без следования через junctions/symlinks/reparse points, с dry-run, отдельным разрешением на apply, журналом операций и блокировкой параллельных запусков.
-- Хранить как минимум одну независимую recovery point **вне физического диска с активной базой** (NAS/другой носитель/удалённое хранилище). Бэкап на D: при данных на D: защищает от ошибок/повреждения, но не от отказа этого диска.
+- Full backups use format 2, a unique backup ID, explicit verified status and an
+  empty dependency list. A snapshot timeout or checksum failure leaves the
+  partial marker and returns failure. Snapshot creation is issued only once;
+  lost replies are reconciled by comparing inventories inside an exclusive
+  maintenance window. No other Qdrant snapshot creator may operate during this
+  window. Missing or ambiguous evidence stops the backup.
+- Snapshot bytes and server SHA-256 must match before publication. A server
+  snapshot from the current operation may be removed only after the verified
+  local backup has been published. Historical server snapshots are not removed.
+- Explicit `-SkipQdrant` creates a rebuild-only backup, not a complete snapshot.
+  Verify this mode with `-AllowRebuild`. Failed implicit snapshots are never
+  accepted as rebuild-only. `-NoVerifyCas` skips duplicate verification during
+  copy; final full CAS hashes remain mandatory.
+- Shared archive-root file lock coordinates new backup/verify/restore/retention
+  tools; the existing history-runner mutex and process/task checks protect the
+  maintenance window on Windows. Do not run older tools or external writers
+  during maintenance. A failed operation does not silently re-enable a disabled
+  scheduled sync. There is no distributed fencing yet (#11).
 
-**Ориентир по объёму на 24.11.2026:** одна полная копия около 33,5 ГБ (PostgreSQL 1,8 ГБ + CAS 13,3 ГБ + Qdrant 18,3 ГБ). Три таких копии занимают примерно 100,5 ГБ, не считая пространства на создание следующей; объём будет расти вместе с данными. Прежняя идея 7 ежедневных + 4 еженедельных + 6 ежемесячных означала до 17 полных копий (около 570 ГБ сегодня) и **отменена как значение по умолчанию**.
+### Space and retention
 
-**Важно:** текущий backup engine отключает только известную задачу `WorkMind Mail Sync`; он пока не гарантирует согласованный снимок при работающих импортёрах и worker-процессах. BACKUP-02 должен согласовать writers/lock/остановку заданий перед созданием согласованного набора PostgreSQL+CAS+Qdrant. До этого используйте проверенный безопасный интервал.
+Configure the actual host Docker data location (VHDX file or containing data
+directory) through `-DockerDataPath` or `WORKMIND_DOCKER_DATA_PATH`. The
+engine resolves paths and groups estimated peak allocations by host volume,
+including CAS, pg_dump, Qdrant temporary and downloaded snapshots. Reserve
+defaults to 100 GiB, system temp reserve to 20 GiB; estimates are conservative
+and are not a guarantee of VHDX growth. Actual space is checked during copying.
+A snapshot creation already executing on the server is not forcibly interrupted.
+Windows local volumes are the supported automatic-retention target.
 
-Автоматическая ротация должна запускаться после успешного backup и verify, но **не удалять** предыдущие точки при сбое нового бэкапа, ошибке проверки, расхождении инвентаризации или признаках активной миграции. Внедрение только после тестов `dry-run`/`apply` и согласования владельцем.
+- With sufficient space retain two newest verified full backups plus the newest
+  from an earlier month (if distinct). With space pressure reduce this target
+  only as needed, never below one fully verified full backup. Checkpoints, their
+  bases, explicitly protected names, `.keep` archives, legacy archives and
+  unknown/unverified objects are excluded from deletion.
+- Only new managed self-contained format-2 full archives are eligible in this
+  phase. Legacy and compound backup adoption/deletion is a separate acceptance
+  task. A corrupt or unknown checkpoint dependency blocks deletion. An unrelated
+  shortage on a different physical volume cannot be resolved by deleting here.
+- Recheck actual free bytes and verified survivor before each removal. Record
+  a durable deletion intent, rename within the managed root, then remove only
+  that archive. Interrupted deletion leaves evidence and blocks subsequent
+  cycles. No live data, source files or Docker volumes are deletion targets.
+- `-AutoRetention` explicitly enables pre-backup pressure rotation and
+  post-verified-backup normal rotation in an exclusive maintenance window.
+  It is off by default. Exit 2 means the full backup was verified but
+  retention needs review; do not resume blindly.
+- Standalone pressure planning is read-only for archives by default:
+  `python -m scripts.backup._retention --backup-root <root> --trigger-free-gib 100 --target-free-gib 120`.
+  Adding `--apply` enables actual deletion on approved Windows maintenance
+  installations only. The command refuses an active runner/writer. The
+  backup-root lock file is operational metadata, not an archive change.
+
+### Remaining integration and acceptance
+
+The automatic pause/retention/resume loop for long-running attachment processing,
+periodic scheduling, legacy archive adoption, Docker compaction and isolated
+restore validation are not yet implemented/accepted. Continue to honor the
+existing runner's disk guard. Do not deploy until the new backup engine and
+retention policy have been validated on an isolated test root and a restore
+test, including actual Windows reparse points, Docker VHDX volumes, snapshot
+timeouts and operator protection. The last verified recovery set is never
+sacrificed for disk capacity. Maintain a separate physical/offsite recovery
+copy; a local file integrity check is not a disaster recovery test.
 
 ---
 
@@ -350,8 +402,8 @@ Register-ScheduledTask -TaskName "WorkMind Daily Backup" -Action $action -Trigge
 
 | Script | Purpose | Key parameters |
 |---|---|---|
-| `backup_workmind.ps1` | Create a full backup | `-BackupRoot`, `-SkipQdrant`, `-NoVerifyCas` |
-| `verify_backup.ps1` | Read-only verify a backup | `-BackupPath`, `-VerifyAllHashes` |
+| `backup_workmind.ps1` | Create a full backup | `-BackupRoot`, `-DockerDataPath`, `-ReserveGB`, `-AutoRetention`, `-ProtectBackup`, `-SkipQdrant`, `-NoVerifyCas` |
+| `verify_backup.ps1` | Read-only verify a backup | `-BackupPath`, `-VerifyAllHashes`, `-AllowRebuild` |
 | `restore_workmind.ps1` | Restore from backup | `-BackupPath`, `-TargetDatabase`, `-TargetWorkmindHome`, `-ConfirmDestructiveRestore`, `-DryRun`, `-SkipCleanup` |
 
 Internal Python engines (called by PS wrappers):
