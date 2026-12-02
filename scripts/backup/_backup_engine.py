@@ -21,6 +21,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.backup._safety import (
+    backup_root_lock, history_runner_mutex, require, safe_root, tree_files,
+    write_json_exclusive,
+)
+from scripts.backup._snapshot import backup_snapshot, cleanup_owned_snapshot
+from scripts.backup._verify_engine import verify_backup
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
@@ -43,7 +51,7 @@ logger = logging.getLogger("workmind.backup")
 # Constants
 # ---------------------------------------------------------------------------
 WORKMIND_VERSION = "0.12.1"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 TASK_NAME = "WorkMind Mail Sync"
 POSTGRES_CONTAINER = "workmind-postgres"
 DB_USER = "workmind"
@@ -166,8 +174,7 @@ def disable_task() -> bool:
         return False
     res = run_ps(f'Disable-ScheduledTask -TaskName "{TASK_NAME}" | Out-Null')
     if res.returncode != 0:
-        logger.warning("Could not disable task: %s", res.stderr.strip())
-        return False
+        raise RuntimeError(f"Could not disable task: {res.stderr.strip()}")
     logger.info("Scheduled task '%s' disabled.", TASK_NAME)
     return True
 
@@ -289,7 +296,7 @@ def backup_cas(
     total_bytes = 0
     errors: list[str] = []
 
-    all_files = [p for p in cas_root.rglob("*") if p.is_file()]
+    all_files = list(tree_files(cas_root))
     logger.info("CAS: found %d objects to back up...", len(all_files))
 
     for src in all_files:
@@ -297,6 +304,8 @@ def backup_cas(
         dst = dest_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
 
+        require(bool(_SHA256_RE.fullmatch(src.name)) and rel.parts == (src.name[:2], src.name[2:4], src.name),
+                f"Invalid CAS object path: {rel}")
         # Copy
         shutil.copy2(src, dst)
         size = dst.stat().st_size
@@ -337,128 +346,54 @@ def backup_cas(
 # Qdrant snapshot
 # ---------------------------------------------------------------------------
 
-def backup_qdrant(
-    backup_dir: Path,
-    qdrant_url: str,
-    collection: str,
-) -> dict[str, Any]:
-    """
-    Create a Qdrant snapshot, download it, verify checksum.
-    Falls back gracefully if snapshot API is unavailable.
-    """
-    import urllib.request
-    import urllib.error
-
-    qdrant_dir = backup_dir / "qdrant"
-    qdrant_dir.mkdir(parents=True, exist_ok=True)
-
-    info: dict[str, Any] = {
-        "collection": collection,
-        "points_count": 0,
-        "snapshot_file": None,
-        "snapshot_size": None,
-        "snapshot_sha256": None,
-        "status": "skipped",
-    }
-
-    # Get collection info (read-only)
-    try:
-        req = urllib.request.Request(
-            f"{qdrant_url}/collections/{collection}",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read())
-        result = data.get("result", {})
-        info["points_count"] = (
-            result.get("points_count") or result.get("indexed_vectors_count") or 0
-        )
-    except Exception as e:
-        logger.warning("Qdrant: could not fetch collection info: %s", e)
-
-    logger.info(
-        "Qdrant collection '%s': %d points. Creating snapshot...",
-        collection, info["points_count"],
+def backup_qdrant(backup_dir: Path, qdrant_url: str, collection: str, *,
+                  points_count: int, check_space=lambda _: None) -> dict[str, Any]:
+    return backup_snapshot(
+        backup_dir, qdrant_url, collection, points_count=points_count,
+        check_space=check_space,
     )
 
-    # Request snapshot creation
-    try:
-        req = urllib.request.Request(
-            f"{qdrant_url}/collections/{collection}/snapshots",
-            data=b"",
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            snap_data = json.loads(resp.read())
 
-        snap_name = snap_data.get("result", {}).get("name", "")
-        if not snap_name:
-            raise RuntimeError(f"Unexpected snapshot response: {snap_data}")
-
-        logger.info("Snapshot created: %s — downloading...", snap_name)
-
-        # Download snapshot
-        snap_url = f"{qdrant_url}/collections/{collection}/snapshots/{snap_name}"
-        snap_file = qdrant_dir / snap_name
-
-        req_dl = urllib.request.Request(snap_url)
-        with urllib.request.urlopen(req_dl, timeout=300) as resp_dl:
-            with snap_file.open("wb") as fh:
-                shutil.copyfileobj(resp_dl, fh)
-
-        snap_size = snap_file.stat().st_size
-        snap_sha256 = sha256_file(snap_file)
-
-        info.update(
-            snapshot_file=f"qdrant/{snap_name}",
-            snapshot_size=snap_size,
-            snapshot_sha256=snap_sha256,
-            status="ok",
-        )
-        logger.info(
-            "Qdrant snapshot saved: %.1f MB  sha256=%s…",
-            snap_size / 1_048_576, snap_sha256[:16],
-        )
-
-        # IMPORTANT: Delete the snapshot from inside the Qdrant container immediately
-        # after download. Without this, every backup permanently occupies ~5-6 GB
-        # inside the Docker volume (workmind_qdrant_data / WSL2 VHDX), which never
-        # shrinks automatically even after the file is deleted.
-        try:
-            import urllib.parse
-            snap_encoded = urllib.parse.quote(snap_name, safe="")
-            del_req = urllib.request.Request(
-                f"{qdrant_url}/collections/{collection}/snapshots/{snap_encoded}",
-                method="DELETE",
-            )
-            with urllib.request.urlopen(del_req, timeout=30) as del_resp:
-                del_data = json.loads(del_resp.read())
-            if del_data.get("status") == "ok":
-                logger.info(
-                    "Qdrant snapshot deleted from container (freed ~%.0f MB from Docker volume).",
-                    snap_size / 1_048_576,
-                )
-            else:
-                logger.warning(
-                    "Qdrant snapshot DELETE returned unexpected response: %s", del_data
-                )
-        except Exception as del_err:
-            logger.warning(
-                "Could not delete Qdrant snapshot from container: %s — "
-                "delete manually via: DELETE %s/collections/%s/snapshots/%s",
-                del_err, qdrant_url, collection, snap_name,
-            )
-
-    except Exception as e:
-        logger.warning(
-            "Qdrant snapshot unavailable: %s — "
-            "index can be rebuilt from PostgreSQL+CAS during restore.",
-            e,
-        )
-        info["status"] = f"unavailable: {e}"
-
+def check_index(project_root: Path) -> dict:
+    result = subprocess.run(
+        [sys.executable, "-m", "apps.index_admin.main", "check"],
+        cwd=project_root, stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", timeout=600,
+    )
+    require(result.returncode == 0, "WorkMind index check failed: " + result.stderr[-2000:])
+    info = json.loads(result.stdout)
+    require(info.get("ok") is True
+            and type(info.get("database_indexed_chunks")) is int
+            and info["database_indexed_chunks"] == info.get("qdrant_points_count"),
+            "Index check did not establish matching counts")
     return info
+
+
+def assert_idle_writers() -> None:
+    # The named runner mutex protects cooperating runners. Also reject
+    # directly launched writers and other enabled WorkMind tasks.
+    if os.name != "nt":
+        raise RuntimeError("Backup maintenance gate currently supports Windows only")
+    command = (
+        '$ErrorActionPreference="Stop"; '
+        '$writers=@(Get-CimInstance Win32_Process | Where-Object { '
+        f'$_.ProcessId -ne {os.getpid()} -and '
+        '$_.ProcessId -ne $PID -and $_.CommandLine -match '
+        "'workmind-(history-import|attachments-worker|attachments-backfill|worker|outlook|sync-now|documents-import|documents-reprocess|knowledge-import|knowledge-extract-now|mcp)\\.exe|apps\\.(history_importer|attachment_processor|processing_worker|outlook_collector|sync_runner|document_ingestion|knowledge_extraction_cli|mcp_server)\\.|_restore_engine\\.py|_backup_engine\\.py|run_mail_first\\.ps1|run_attachments_only\\.ps1.*-Mode Run|apps\\.index_admin\\.main.*(rebuild|payload-indexes)' }); "
+        '$tasks=@(Get-ScheduledTask | Where-Object { $_.TaskName -match "WorkMind" -and $_.State -ne "Disabled" }); '
+        'if ($writers.Count -gt 0 -or $tasks.Count -gt 0) { '
+        '$writers | Select-Object ProcessId,Name | Out-String; '
+        '$tasks | Select-Object TaskName,State | Out-String; exit 1 }; exit 0'
+    )
+    result = run_ps(command, timeout=60)
+    require(result.returncode == 0, "Other WorkMind writers or enabled tasks: " + result.stdout + result.stderr)
+
+
+def check_no_unresolved_operations(settings) -> None:
+    require(not (settings.run_dir / "attachment-recovery-in-progress.json").exists(),
+            "Unfinished attachment recovery")
+    active = _pg_query("SELECT count(*) FROM processing_jobs WHERE status = 'processing';")
+    require(active == "0", "Unresolved processing jobs or PostgreSQL query failed")
 
 
 # ---------------------------------------------------------------------------
@@ -514,8 +449,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    backup_root = Path(args.backup_root)
+    backup_root = Path(args.backup_root).absolute()
     backup_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with history_runner_mutex(), backup_root_lock(backup_root) as root:
+            return _run_backup(args, root)
+    except (OSError, RuntimeError) as exc:
+        logger.error("BACKUP FAILED: %s", exc)
+        return 1
+
+
+def _run_backup(args, backup_root: Path) -> int:
 
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_name = f"WorkMindBackup-{timestamp}"
@@ -523,7 +467,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Mark as partial until complete
     partial_marker = backup_root / f"{backup_name}.partial"
-    partial_marker.touch()
+    require(not backup_dir.exists(), "Backup directory already exists")
+    partial_marker.touch(exist_ok=False)
 
     logger.info("=" * 60)
     logger.info("WorkMind Backup  %s", timestamp)
@@ -550,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest: dict[str, Any] = {
         "format_version": FORMAT_VERSION,
+        "backup_kind": "rebuild_required" if args.skip_qdrant else "full",
+        "status": "verifying",
         "created_at": utc_now_iso(),
         "workmind_version": WORKMIND_VERSION,
         "git_commit": git_commit,
@@ -560,13 +507,18 @@ def main(argv: list[str] | None = None) -> int:
         "qdrant": {},
     }
 
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir.mkdir(parents=False, exist_ok=False)
     task_was_disabled = False
 
     try:
         # 1. Wait for any running sync, then disable scheduler
         wait_for_task_idle()
         task_was_disabled = disable_task()
+        require(task_state() in (None, "1"), "Scheduled sync is not disabled")
+        assert_idle_writers()
+        check_no_unresolved_operations(settings)
+        if not args.skip_qdrant:
+            manifest["index_check"] = check_index(project_root)
 
         # 2. PostgreSQL
         pg_info = backup_postgres(backup_dir)
@@ -590,7 +542,12 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             }
         else:
-            manifest["qdrant"] = backup_qdrant(backup_dir, qdrant_url, qdrant_collection)
+            manifest["qdrant"] = backup_qdrant(
+                backup_dir, qdrant_url, qdrant_collection,
+                points_count=manifest["index_check"]["database_indexed_chunks"],
+            )
+            require(check_index(project_root) == manifest["index_check"],
+                    "Index changed during backup")
 
         # 5. Metadata
         write_metadata(
@@ -602,12 +559,28 @@ def main(argv: list[str] | None = None) -> int:
 
         # 6. Write manifest (no secrets)
         manifest_path = backup_dir / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        write_json_exclusive(manifest_path, manifest)
+        require(verify_backup(backup_dir, verify_all_hashes=not args.no_verify_cas,
+                              allow_rebuild=args.skip_qdrant, _allow_partial=True),
+                "Backup verification failed")
+        if args.no_verify_cas:
+            manifest["status"] = "unverified_cas"
+            # Do not advertise a skipped CAS hash check as a verified copy.
+            logger.warning("CAS hashes skipped; backup is not eligible for automatic retention")
+        else:
+            manifest["status"] = "verified"
+        manifest_temp = backup_dir / "manifest.verified.tmp"
+        write_json_exclusive(manifest_temp, manifest)
+        os.replace(manifest_temp, manifest_path)
 
-        # 7. Remove partial marker
-        partial_marker.unlink(missing_ok=True)
+        # 7. Publish only after verification. Retain the temporary server
+        # snapshot until the complete local copy has been published.
+        partial_marker.unlink()
+        if not args.skip_qdrant and not args.no_verify_cas:
+            try:
+                cleanup_owned_snapshot(backup_dir, qdrant_url, manifest["qdrant"])
+            except Exception as exc:
+                logger.warning("Verified backup saved; server snapshot cleanup needs review: %s", exc)
 
         logger.info("=" * 60)
         logger.info("BACKUP COMPLETE: %s", backup_dir)
