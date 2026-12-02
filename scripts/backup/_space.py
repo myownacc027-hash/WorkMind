@@ -15,7 +15,8 @@ GIB = 1024 ** 3
 
 
 def existing_path(path: Path) -> Path:
-    return path.resolve(strict=True)
+    resolved = path.resolve(strict=True)
+    return resolved.parent if resolved.is_file() else resolved
 
 
 def volume_key(path: Path):
@@ -50,7 +51,7 @@ def plan_space(requirements, *, reserve_bytes: int) -> list[dict]:
         resolved = existing_path(Path(path))
         key = volume_key(resolved)
         item = grouped.setdefault(key, {
-            "path": str(resolved), "allocation": 0, "reserve": reserve_bytes,
+            "volume": str(key), "path": str(resolved), "allocation": 0, "reserve": reserve_bytes,
         })
         item["allocation"] += allocation
     report = []
