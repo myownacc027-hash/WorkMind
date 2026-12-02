@@ -55,7 +55,14 @@ function Log([string] $Message) {
 }
 
 function Read-Json([string] $Path) {
-    Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    # Readers of atomic snapshots must permit replacement on Windows.
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', $share)
+    try {
+        $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
+        try { $reader.ReadToEnd() | ConvertFrom-Json }
+        finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 function Save-State {
@@ -430,7 +437,8 @@ try {
         Save-State
         $label = 'pass-' + $state.pass
         Log ('Проход ' + $state.pass + ', осталось ' + $queue.pending)
-        $argsLine = '-u -m apps.attachment_processor.main --batch-size ' + $BatchSize + ' --until-empty --max-batches ' + $BatchesPerPass
+        $passReport = Join-Path $sessionDir ($label + '.result.json')
+        $argsLine = '-u -m apps.attachment_processor.main --batch-size ' + $BatchSize + ' --until-empty --max-batches ' + $BatchesPerPass + ' --pass-report-file "' + $passReport + '"'
         $childResult = @(Invoke-Child -Arguments $argsLine -StdoutPath (Join-Path $sessionDir ($label + '.stdout.log')) -StderrPath (Join-Path $sessionDir ($label + '.stderr.log')) -TrackPass)
         $state.worker_pid = $null
         if ($childResult.Count -ne 1 -or $childResult[0] -isnot [int]) {
@@ -440,8 +448,9 @@ try {
         Log ('Код завершения Python: ' + $exitCode)
         if ($exitCode -notin @(0,2)) { throw ('Аварийный код обработчика: ' + $exitCode) }
 
-        $worker = Read-Json $cfg.worker_status
-        if (-not $worker.started_at -or [DateTimeOffset]::Parse($worker.started_at) -lt $passStarted.AddSeconds(-1) -or
+        # The live monitor is never an authoritative completion receipt.
+        $worker = Read-Json $passReport
+        if ($null -eq $worker.exit_code -or [int]$worker.exit_code -ne $exitCode -or -not $worker.started_at -or [DateTimeOffset]::Parse($worker.started_at) -lt $passStarted.AddSeconds(-1) -or
             ($exitCode -eq 2 -and $worker.totals.batches -ne $BatchesPerPass) -or
             ($exitCode -eq 0 -and $worker.last_batch.claimed -ne 0)) {
             throw 'Статус обработчика устарел или не соответствует текущему проходу.'
@@ -450,10 +459,17 @@ try {
         Assert-Queue $queue
         $advanced = [long]$queue.completed - [long]$before.completed
         if ($worker.totals.failed -ne 0 -or $queue.total -ne $before.total -or
+            $null -eq $worker.totals.completed -or $null -eq $worker.totals.failed -or
             $advanced -ne [long]$worker.totals.completed -or
+            $queue.pending -ne [long]$worker.remaining_jobs -or
             ($before.pending - $queue.pending) -ne $advanced -or
             ($advanced -le 0 -and $queue.pending -gt 0)) {
             throw 'Ошибки или несогласованный прогресс прохода. Автоматический повтор не выполняется.'
+        }
+        if ($worker.monitoring_warnings -gt 0) {
+            Log ('Предупреждения мониторинга за проход: ' + $worker.monitoring_warnings)
+            Check-Index
+            $lastCheck = [long]$queue.completed
         }
         Log ('Завершено за проход: ' + $advanced + ', чанков: ' + $worker.totals.chunks + ', осталось: ' + $queue.pending)
         Save-State
