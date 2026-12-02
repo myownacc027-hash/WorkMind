@@ -16,7 +16,6 @@ from datetime import UTC, datetime
 from qdrant_client import models
 from sqlalchemy import func, select
 
-from apps.attachment_processor.qdrant_writes import WRITE_TIMEOUT_SECONDS
 from apps.attachment_processor.worker import (
     AttachmentIntegrityError,
     _process_claimed_batch,
@@ -33,6 +32,9 @@ from packages.storage import resolve_attachment_path, sha256_file
 
 FIELDS = ("source_type", "source_id", "chunk_index", "content_hash", "text")
 MAX_RECOVERY_CHUNKS = 50_000
+# Explicit server-side deadline, not just the HTTP client timeout.
+RECOVERY_READ_TIMEOUT_SECONDS = 600
+RECOVERY_LOOKUP_BATCH = 256
 
 
 def require(condition, message: str) -> None:
@@ -54,27 +56,34 @@ def indexed_count(session) -> int:
     ))
 
 
-def affected_points(client, collection, source_ids, *, max_points: int) -> dict[str, dict]:
+def exact_count(client, collection, *, count_filter=None) -> int:
+    return int(client.count(
+        collection_name=collection, count_filter=count_filter,
+        exact=True, timeout=RECOVERY_READ_TIMEOUT_SECONDS,
+    ).count)
+
+
+def affected_points(client, collection, source_ids, *, expected, expected_count: int) -> dict[str, dict]:
+    """Prove the affected-source set without a collection-wide ordered scroll.
+
+    Direct lookup enumerates all reconstructed IDs, and a separate exact
+    filtered count proves that no other point with an affected source ID
+    exists. Include ALL source types in the count to detect collisions.
+    """
+    sources = set(map(str, source_ids))
+    require(bool(sources), "Empty recovery source set")
+    points = _retrieve_existing(client, collection, expected)
+    require(len(points) == expected_count, "Unexpected number of reconstructed points found")
+    require(all(p.get("source_id") in sources for p in points.values()),
+            "A reconstructed point ID belongs to an unrelated source")
+
     query = models.Filter(must=[
-        models.FieldCondition(key="source_id", match=models.MatchAny(any=sorted(map(str, source_ids))))
+        models.FieldCondition(key="source_id", match=models.MatchAny(any=sorted(sources)))
     ])
-    points: dict[str, dict] = {}
-    offset = None
-    while True:
-        page, next_offset = client.scroll(
-            collection_name=collection, scroll_filter=query, offset=offset,
-            limit=512, with_payload=True, with_vectors=False,
-        )
-        for point in page:
-            key = str(point.id)
-            require(key not in points, "Repeated point in affected-source scan")
-            require(point.payload is not None, "Affected point has no payload")
-            points[key] = point.payload
-        require(len(points) <= max_points, "More affected points than expected")
-        if next_offset is None:
-            return points
-        require(next_offset != offset and bool(page), "Non-advancing point scan")
-        offset = next_offset
+    print(f"Recovery: checking exact source count for {len(sources)} sources", flush=True)
+    total = exact_count(client, collection, count_filter=query)
+    require(total == len(points), "Unexpected affected-source points outside reconstructed IDs")
+    return points
 
 
 def validate_orphans(orphan_points, expected, *, expected_extra: int) -> None:
@@ -98,10 +107,11 @@ def _no_point_collisions(session, point_ids) -> None:
 def _retrieve_existing(client, collection, expected) -> dict[str, dict]:
     found = {}
     keys = sorted(expected)
-    for start in range(0, len(keys), 512):
+    for start in range(0, len(keys), RECOVERY_LOOKUP_BATCH):
         page = client.retrieve(
-            collection_name=collection, ids=keys[start:start + 512],
+            collection_name=collection, ids=keys[start:start + RECOVERY_LOOKUP_BATCH],
             with_payload=True, with_vectors=False,
+            timeout=RECOVERY_READ_TIMEOUT_SECONDS,
         )
         for point in page:
             key = str(point.id)
@@ -138,7 +148,7 @@ def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra,
     require(db_before == expected_db, "PostgreSQL indexed count changed")
     collection = settings.qdrant_collection
     require(client.collection_exists(collection), "Collection missing")
-    qdrant_before = client.count(collection_name=collection, exact=True).count
+    qdrant_before = exact_count(client, collection)
     require(qdrant_before - db_before == expected_extra, "Index difference changed")
 
     expected = {}
@@ -184,10 +194,11 @@ def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra,
         summary.append({"job_id": str(job.id), "source_id": str(attachment.id),
                         "status": result.status, "planned_chunks": len(chunks)})
 
-    orphans = affected_points(client, collection, source_ids, max_points=expected_extra)
+    print(f"Recovery: reconstructed {len(expected)} point IDs", flush=True)
+    orphans = affected_points(
+        client, collection, source_ids, expected=expected, expected_count=expected_extra,
+    )
     validate_orphans(orphans, expected, expected_extra=expected_extra)
-    require(_retrieve_existing(client, collection, expected) == orphans,
-            "An expected ID collides with another Qdrant point")
     _no_point_collisions(session, expected)
     old_chunk_ids = [uuid.UUID(str(p["chunk_id"])) for p in orphans.values()]
     require(len(set(old_chunk_ids)) == len(old_chunk_ids), "Duplicate old chunk IDs")
@@ -209,7 +220,7 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
     configure_logging(settings.log_level)
     marker = settings.run_dir / "attachment-recovery-in-progress.json"
     require(not marker.exists(), "Unresolved recovery marker requires review")
-    client = get_qdrant_client(timeout=WRITE_TIMEOUT_SECONDS)
+    client = get_qdrant_client(timeout=RECOVERY_READ_TIMEOUT_SECONDS + 30)
     collection = settings.qdrant_collection
     try:
         with SessionLocal() as session:
@@ -245,9 +256,11 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
 
             def check_before_commit(payloads):
                 require(payloads == written, "Recovery payload set changed")
-                require(affected_points(client, collection, source_ids, max_points=len(written)) == written,
+                require(affected_points(
+                    client, collection, source_ids, expected=written, expected_count=len(written),
+                ) == written,
                         "Recovery source payload mismatch before commit")
-                require(client.count(collection_name=collection, exact=True).count == plan["expected_after"],
+                require(exact_count(client, collection) == plan["expected_after"],
                         "Qdrant count differs before commit")
                 require(indexed_count(session) == plan["expected_after"],
                         "Uncommitted PostgreSQL count differs")
@@ -284,9 +297,11 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
                         and row.chunk_index == payload["chunk_index"] and row.text == payload["text"]
                         and row.content_hash == payload["content_hash"], "Committed chunk payload differs")
 
-        found = affected_points(client, collection, source_ids, max_points=len(written))
+        found = affected_points(
+            client, collection, source_ids, expected=written, expected_count=len(written),
+        )
         require(found == written, "Post-recovery Qdrant payload mismatch")
-        qdrant_after = client.count(collection_name=collection, exact=True).count
+        qdrant_after = exact_count(client, collection)
         require(qdrant_after == after, "Post-recovery exact count mismatch")
         report = {"database_indexed_chunks": after, "qdrant_points": qdrant_after,
                   "count_delta": 0, "verified_affected_points": len(written),
