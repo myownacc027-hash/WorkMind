@@ -18,6 +18,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -306,30 +307,23 @@ def test_backup_partial_marker_on_failure(tmp_path: Path) -> None:
     backup_root = tmp_path / "backups"
     backup_root.mkdir()
 
-    # Mock: settings load, disable_task, enable_task, wait_for_task_idle
-    # and make pg_dump fail
+    # Never acquire the real runner mutex or inspect the live installation
+    # in an offline unit test, including while the operator imports mail.
     fake_settings = SimpleNamespace(
         workmind_home=tmp_path,
         qdrant_url="http://localhost:6333",
         qdrant_collection="workmind_chunks",
     )
-
-    failed_proc = MagicMock()
-    failed_proc.returncode = 1
-    failed_proc.stderr = b"pg_dump: error: connection refused"
-
     with (
-        patch.object(be, "get_settings", return_value=fake_settings, create=True),
-        patch("subprocess.run", return_value=failed_proc),
+        patch.object(be, "history_runner_mutex", return_value=nullcontext()),
+        patch("packages.common.config.get_settings", return_value=fake_settings),
+        patch.object(be, "get_git_info", return_value=("test", "")),
         patch.object(be, "wait_for_task_idle"),
         patch.object(be, "disable_task", return_value=False),
+        patch.object(be, "task_state", return_value=None),
+        patch.object(be, "assert_idle_writers", side_effect=RuntimeError("simulated failure")),
         patch.object(be, "enable_task"),
-        patch("sys.path"),
     ):
-        # Inject fake get_settings into the module
-        original = getattr(be, "_injected_settings", None)
-        be._injected_settings = fake_settings  # type: ignore[attr-defined]
-
         exit_code = be.main(["--backup-root", str(backup_root)])
 
     # Should have failed
@@ -379,6 +373,13 @@ def _make_minimal_backup(tmp_path: Path) -> Path:
     (meta / "alembic.txt").write_text("Revision: 0011\n")
     (meta / "environment.json").write_text("{}")
 
+    # A full backup must contain a snapshot. Older accidental missing
+    # snapshots are no longer treated as a successful full backup.
+    qdir = backup_dir / "qdrant"
+    qdir.mkdir()
+    snapshot = b"snapshot fixture"
+    (qdir / "test.snapshot").write_bytes(snapshot)
+
     # Manifest
     manifest = {
         "format_version": 1,
@@ -400,7 +401,11 @@ def _make_minimal_backup(tmp_path: Path) -> Path:
         },
         "qdrant": {
             "collection": "workmind_chunks",
-            "status": "skipped",
+            "status": "ok",
+            "points_count": 2,
+            "snapshot_file": "qdrant/test.snapshot",
+            "snapshot_size": len(snapshot),
+            "snapshot_sha256": hashlib.sha256(snapshot).hexdigest(),
         },
     }
     (backup_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -454,3 +459,42 @@ def test_verify_backup_fails_missing_manifest(tmp_path: Path, verify_engine) -> 
     (backup_dir / "manifest.json").unlink()
     result = verify_engine.verify_backup(backup_dir)
     assert result is False
+
+
+def test_failed_snapshot_is_not_full_backup(tmp_path, verify_engine):
+    backup = _make_minimal_backup(tmp_path)
+    manifest_path = backup / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["qdrant"] = {"status": "unavailable: timeout"}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not verify_engine.verify_backup(backup)
+    assert not verify_engine.verify_backup(backup, allow_rebuild=True)
+
+
+def test_explicit_rebuild_only_requires_opt_in(tmp_path, verify_engine):
+    backup = _make_minimal_backup(tmp_path)
+    manifest_path = backup / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["qdrant"] = {"status": "skipped_by_flag"}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not verify_engine.verify_backup(backup)
+    assert verify_engine.verify_backup(backup, allow_rebuild=True)
+
+
+@pytest.mark.parametrize("field", ["sha256", "size"])
+def test_missing_dump_integrity_fields_fail(tmp_path, verify_engine, field):
+    backup = _make_minimal_backup(tmp_path)
+    manifest_path = backup / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["postgres"][field]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not verify_engine.verify_backup(backup)
+
+
+def test_missing_server_snapshot_hash_fails(tmp_path, verify_engine):
+    backup = _make_minimal_backup(tmp_path)
+    manifest_path = backup / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["qdrant"]["snapshot_sha256"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not verify_engine.verify_backup(backup)
