@@ -569,6 +569,7 @@ def _run_backup(args, backup_root: Path) -> int:
     backup_dir.mkdir(parents=False, exist_ok=False)
     task_was_disabled = False
     safe_to_resume = False
+    published = False
 
     try:
         # 1. Wait for any running sync, then disable scheduler
@@ -692,6 +693,7 @@ def _run_backup(args, backup_root: Path) -> int:
         # 7. Publish only after verification. Retain the temporary server
         # snapshot until the complete local copy has been published.
         partial_marker.unlink()
+        published = True
         if not args.skip_qdrant:
             try:
                 cleanup_owned_snapshot(backup_dir, qdrant_url, manifest["qdrant"])
@@ -732,6 +734,9 @@ def _run_backup(args, backup_root: Path) -> int:
         return 0
 
     except Exception as exc:
+        if published:
+            logger.error("BACKUP VERIFIED; MAINTENANCE NEEDS REVIEW: %s", exc)
+            return 2
         logger.error("BACKUP FAILED: %s", exc)
         # Leave partial marker so the incomplete directory is clearly marked
         try:
