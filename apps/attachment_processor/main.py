@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import typer
 from sqlalchemy import func, select
 
-from apps.attachment_processor.common import write_json_status
+from apps.attachment_processor.common import write_json_status, write_pass_report
 from apps.attachment_processor.worker import run_attachment_batch
 from packages.common.config import get_settings
 from packages.common.logging import configure_logging
@@ -49,6 +50,9 @@ def run(
         min=1,
         max=1_000_000,
     ),
+    pass_report_file: Path | None = typer.Option(
+        None, "--pass-report-file", help="Exclusive final report for the coordinator."
+    ),
 ) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -65,6 +69,7 @@ def run(
         "batches": 0,
     }
 
+    monitoring_warnings = 0
     for _ in range(max_batches):
         result = run_attachment_batch(
             SessionLocal,
@@ -112,11 +117,16 @@ def run(
             "totals": totals,
             "last_batch": result,
         }
-        write_json_status(
+        status["monitoring_warnings"] = monitoring_warnings
+        warning = write_json_status(
             settings.attachment_worker_status_file,
             settings.attachment_worker_log_file,
             status,
         )
+        if warning is not None:
+            monitoring_warnings += 1
+            status["monitoring_warning"] = warning
+        status["monitoring_warnings"] = monitoring_warnings
         typer.echo(
             json.dumps(
                 status,
@@ -125,11 +135,11 @@ def run(
             )
         )
 
-        if result["claimed"] == 0:
-            return
-        if not until_empty:
+        if result["claimed"] == 0 or not until_empty:
+            write_pass_report(pass_report_file, status, exit_code=0)
             return
 
+    write_pass_report(pass_report_file, status, exit_code=2)
     raise typer.Exit(code=2)
 
 
