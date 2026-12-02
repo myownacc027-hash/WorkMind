@@ -41,6 +41,7 @@ def test_applied_then_timeout_replays_identical_objects_without_duplicates(monke
     def upsert(**kwargs):
         assert kwargs["wait"] is True
         assert kwargs["ordering"] == models.WriteOrdering.STRONG
+        assert kwargs["timeout"] == writes.WRITE_TIMEOUT_SECONDS
         requests.append(kwargs["points"])
         for point in kwargs["points"]:
             stored[str(point.id)] = point
@@ -177,21 +178,82 @@ def test_wrong_orphan_content_or_identity_is_rejected(field, value):
         recovery.validate_orphans(orphans, expected, expected_extra=1)
 
 
-def test_affected_scan_refuses_extra_points():
+def lookup_fixture():
+    expected, orphans = orphan_fixture()
+    sources = {uuid.UUID(value["source_id"]) for value in expected.values()}
     client = Mock()
-    client.scroll.return_value = ([SimpleNamespace(id=str(uuid.uuid4()), payload={})], None)
-    with pytest.raises(AttachmentIntegrityError, match="More affected points"):
-        recovery.affected_points(client, "test_only", {uuid.uuid4()}, max_points=0)
-
-
-def test_affected_scan_detects_nonadvancing_offset():
-    client = Mock()
-    client.scroll.side_effect = [
-        ([SimpleNamespace(id=str(uuid.uuid4()), payload={})], "same"),
-        ([SimpleNamespace(id=str(uuid.uuid4()), payload={})], "same"),
+    client.retrieve.return_value = [
+        SimpleNamespace(id=key, payload=value) for key, value in orphans.items()
     ]
-    with pytest.raises(AttachmentIntegrityError, match="Non-advancing"):
-        recovery.affected_points(client, "test_only", {uuid.uuid4()}, max_points=5)
+    client.count.return_value = SimpleNamespace(count=len(orphans))
+    return client, sources, expected, orphans
+
+
+def test_recovery_reads_deterministic_ids_and_counts_exactly():
+    client, sources, expected, orphans = lookup_fixture()
+    actual = recovery.affected_points(
+        client, "test_only", sources, expected=expected, expected_count=1,
+    )
+    assert actual == orphans
+    client.scroll.assert_not_called()
+    retrieve = client.retrieve.call_args.kwargs
+    assert set(retrieve["ids"]) == set(expected)
+    assert retrieve["timeout"] == recovery.RECOVERY_READ_TIMEOUT_SECONDS
+    count = client.count.call_args.kwargs
+    assert count["exact"] is True
+    assert count["timeout"] == recovery.RECOVERY_READ_TIMEOUT_SECONDS
+    conditions = count["count_filter"].must
+    assert len(conditions) == 1
+    assert conditions[0].key == "source_id"
+    assert set(conditions[0].match.any) == set(map(str, sources))
+
+
+def test_recovery_rejects_points_outside_reconstructed_ids():
+    client, sources, expected, orphans = lookup_fixture()
+    client.count.return_value = SimpleNamespace(count=2)
+    with pytest.raises(AttachmentIntegrityError, match="outside reconstructed IDs"):
+        recovery.affected_points(
+            client, "test_only", sources, expected=expected, expected_count=1,
+        )
+
+
+def test_recovery_rejects_missing_reconstructed_points():
+    client, sources, expected, orphans = lookup_fixture()
+    client.retrieve.return_value = []
+    with pytest.raises(AttachmentIntegrityError, match="Unexpected number"):
+        recovery.affected_points(
+            client, "test_only", sources, expected=expected, expected_count=1,
+        )
+    client.count.assert_not_called()
+
+
+def test_recovery_rejects_unrelated_source_at_expected_id():
+    client, sources, expected, orphans = lookup_fixture()
+    client.retrieve.return_value[0].payload = {
+        **client.retrieve.return_value[0].payload, "source_id": str(uuid.uuid4()),
+    }
+    with pytest.raises(AttachmentIntegrityError, match="unrelated source"):
+        recovery.affected_points(
+            client, "test_only", sources, expected=expected, expected_count=1,
+        )
+
+
+def test_recovery_rejects_repeated_retrieved_point():
+    client, sources, expected, orphans = lookup_fixture()
+    client.retrieve.return_value *= 2
+    with pytest.raises(AttachmentIntegrityError, match="Unexpected point lookup"):
+        recovery.affected_points(
+            client, "test_only", sources, expected=expected, expected_count=1,
+        )
+
+
+def test_recovery_count_timeout_is_not_treated_as_zero():
+    client, sources, expected, orphans = lookup_fixture()
+    client.count.side_effect = timeout()
+    with pytest.raises(ResponseHandlingException):
+        recovery.affected_points(
+            client, "test_only", sources, expected=expected, expected_count=1,
+        )
 
 
 def test_recovery_marker_blocks_even_direct_worker(tmp_path):
