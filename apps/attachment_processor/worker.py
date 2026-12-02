@@ -31,7 +31,13 @@ from packages.processing.chunking import (
     chunk_text,
 )
 from packages.processing.embeddings import embed_texts
-from packages.search.indexer import delete_points, upsert_chunks
+from apps.attachment_processor.qdrant_writes import (
+    WRITE_TIMEOUT_SECONDS,
+    delete_exact,
+    upsert_exact,
+    verify_payloads,
+)
+from packages.search.indexer import ensure_collection
 from packages.search.qdrant import get_qdrant_client
 from packages.storage import resolve_attachment_path
 
@@ -173,6 +179,8 @@ def _process_claimed_batch(
     *,
     job_ids: list[uuid.UUID],
     settings: Settings,
+    recovery_orphans: dict[str, dict] | None = None,
+    recovery_prepared=None,
 ) -> dict[str, int]:
     jobs = [
         session.get(ProcessingJob, job_id)
@@ -206,6 +214,8 @@ def _process_claimed_batch(
                 )
             )
         )
+        if recovery_orphans is not None and existing:
+            raise AttachmentIntegrityError("Recovery cannot replace existing DB chunks")
         path = resolve_attachment_path(attachment)
         if path is None or not path.is_file():
             raise AttachmentIntegrityError(f"Archived attachment missing: {attachment.id}")
@@ -343,14 +353,7 @@ def _process_claimed_batch(
         successful_jobs.append((job, attachment))
 
     session.flush()
-    # Complete inference before the first external index mutation.
-    vectors: list[list[float]] = []
-    for text_batch in _batched(
-        [row.text for row in rows],
-        256,
-    ):
-        vectors.extend(embed_texts(text_batch))
-
+    # Compute new payloads before first index mutation.
     point_ids = [
         row.qdrant_point_id
         for row in rows
@@ -364,9 +367,29 @@ def _process_claimed_batch(
             strict=True,
         )
     ]
+    if recovery_orphans is not None:
+        expected = dict(zip(map(str, point_ids), payloads, strict=True))
+        for point_id, old in recovery_orphans.items():
+            current = expected.get(point_id)
+            # Old chunk_id came from an aborted DB transaction; all other
+            # identity/content fields must agree with fresh extraction.
+            if current is None or any(
+                current.get(key) != old.get(key)
+                for key in ("source_type", "source_id", "chunk_index", "content_hash", "text")
+            ):
+                raise AttachmentIntegrityError(
+                    f"Recovery point does not match reconstructed source: {point_id}"
+                )
+        if recovery_prepared is not None:
+            recovery_prepared(expected)
+
+    # Complete inference before the first external index mutation.
+    vectors: list[list[float]] = []
+    for text_batch in _batched([row.text for row in rows], 256):
+        vectors.extend(embed_texts(text_batch))
     _validate_vectors(rows, point_ids, vectors)
     if rows or old_point_ids:
-        qdrant = get_qdrant_client()
+        qdrant = get_qdrant_client(timeout=WRITE_TIMEOUT_SECONDS)
         if not qdrant.collection_exists(settings.qdrant_collection):
             if old_point_ids or session.scalar(
                 select(DocumentChunk.id)
@@ -374,16 +397,25 @@ def _process_claimed_batch(
                 .limit(1)
             ) is not None:
                 raise AttachmentIntegrityError("Existing Qdrant collection is missing")
-        delete_points(qdrant, old_point_ids)
+            if recovery_orphans is not None:
+                raise AttachmentIntegrityError("Recovery collection is missing")
+            ensure_collection(qdrant, vector_size=len(vectors[0]))
+        delete_exact(qdrant, collection=settings.qdrant_collection, point_ids=old_point_ids)
 
     for start in range(0, len(rows), 512):
         end = start + 512
-        upsert_chunks(
+        upsert_exact(
             qdrant,
+            collection=settings.qdrant_collection,
             point_ids=point_ids[start:end],
             vectors=vectors[start:end],
             payloads=payloads[start:end],
         )
+        if recovery_orphans is not None:
+            verify_payloads(
+                qdrant, collection=settings.qdrant_collection,
+                expected=dict(zip(map(str, point_ids[start:end]), payloads[start:end], strict=True)),
+            )
 
     now = datetime.now(UTC)
     for row in rows:
