@@ -201,6 +201,7 @@ def _process_claimed_batch(
     settings: Settings,
     recovery_orphans: dict[str, dict] | None = None,
     recovery_prepared: Callable[[dict[str, dict]], None] | None = None,
+    recovery_written: Callable[[dict[str, dict]], None] | None = None,
 ) -> dict[str, int]:
     jobs = [
         session.get(ProcessingJob, job_id)
@@ -447,6 +448,9 @@ def _process_claimed_batch(
         job.last_error = None
         job.locked_at = None
 
+    if recovery_written is not None:
+        session.flush()
+        recovery_written(dict(zip(map(str, point_ids), payloads, strict=True)))
     session.commit()
     logger.info(
         "attachment_batch_completed",
