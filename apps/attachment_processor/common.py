@@ -24,9 +24,11 @@ def _publish_live_status(status_file: Path, value: dict[str, Any]) -> str | None
         f".{status_file.name}.{uuid.uuid4().hex}.tmp"
     )
     text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    created = False
     try:
         # A failure to create/write the temporary file is NOT a replace race.
         with temporary.open("x", encoding="utf-8") as handle:
+            created = True
             handle.write(text)
         last_error: OSError | None = None
         for attempt in range(len(_REPLACE_DELAYS) + 1):
@@ -48,7 +50,8 @@ def _publish_live_status(status_file: Path, value: dict[str, Any]) -> str | None
     finally:
         # Remove only this invocation's private temporary file.
         try:
-            temporary.unlink(missing_ok=True)
+            if created:
+                temporary.unlink(missing_ok=True)
         except OSError as exc:
             if not _windows_sharing_error(exc):
                 raise
@@ -60,7 +63,7 @@ def write_json_status(
     log_file: Path,
     value: dict[str, Any],
 ) -> str | None:
-    """Publish best-effort live status, but require a durable audit record.
+    """Publish best-effort live status, but require a separate audit record.
 
     A blocked Windows rename is harmless: the DB commit has already
     succeeded. The JSONL audit log and the per-pass final report are not
@@ -72,6 +75,8 @@ def write_json_status(
     record = dict(value)
     if warning is not None:
         record["monitoring_warning"] = warning
+        if "monitoring_warnings" in record:
+            record["monitoring_warnings"] += 1
     with log_file.open("a", encoding="utf-8") as handle:
         handle.write(
             json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
