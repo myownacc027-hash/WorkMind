@@ -39,7 +39,7 @@ from apps.attachment_processor.qdrant_writes import (
 )
 from packages.search.indexer import ensure_collection
 from packages.search.qdrant import get_qdrant_client
-from packages.storage import resolve_attachment_path
+from packages.storage import resolve_attachment_path, sha256_file
 
 logger = structlog.get_logger(__name__)
 T = TypeVar("T")
@@ -247,6 +247,11 @@ def _process_claimed_batch(
             path.stat().st_size != attachment.stored_object.size_bytes
         ):
             raise AttachmentIntegrityError(f"Archived attachment size mismatch: {attachment.id}")
+        if recovery_orphans is not None and (
+            attachment.stored_object is None
+            or sha256_file(path) != attachment.stored_object.sha256
+        ):
+            raise AttachmentIntegrityError(f"Recovery CAS hash mismatch: {attachment.id}")
         attachment.processing_status = "processing"
         attachment.last_error = None
 
@@ -475,6 +480,9 @@ def run_attachment_batch(
     settings: Settings,
     batch_size: int,
 ) -> dict[str, int]:
+    run_dir = getattr(settings, "run_dir", None)
+    if run_dir is not None and (run_dir / "attachment-recovery-in-progress.json").exists():
+        raise AttachmentIntegrityError("Unresolved attachment recovery marker requires review")
     with session_factory() as session:
         unresolved = session.scalar(
             select(ProcessingJob.id)
