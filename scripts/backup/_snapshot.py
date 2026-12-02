@@ -7,6 +7,7 @@ never sent again automatically.
 from __future__ import annotations
 
 import json
+import http.client
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from scripts.backup._safety import SHA256, read_json, require, sha256_file, write_json_exclusive
+from scripts.backup._safety import SHA256, ordinary_path, read_json, require, sha256_file, write_json_exclusive
 
 logger = logging.getLogger("workmind.backup.snapshot")
 CREATE_TIMEOUT = 3600
@@ -157,7 +158,25 @@ def backup_snapshot(backup_dir: Path, qdrant_url: str, collection: str, *, point
         "name": name, "size": size, "sha256": checksum,
         "creation_time": row["creation_time"],
     })
-    target = _download(url, row, directory, check_space)
+    # Retry only retrieval of the same immutable server snapshot, never
+    # snapshot creation or an integrity/disk-capacity failure.
+    for attempt in range(3):
+        try:
+            target = _download(url, row, directory, check_space)
+            break
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
+            if attempt == 2:
+                raise
+            logger.warning("Snapshot download interrupted: %s; retrying same snapshot", exc)
+            rows = inventory(url)
+            require(name in rows and metadata(rows[name]) == (name, size, checksum),
+                    "Server snapshot changed before download retry")
+            partial = directory / (name + ".download.partial")
+            if partial.exists() or partial.is_symlink():
+                ordinary_path(partial, directory=False).unlink()
+            time.sleep(2 * (attempt + 1))
     return {
         "collection": collection, "points_count": points_count,
         "snapshot_file": "qdrant/" + target.name, "snapshot_size": size,
