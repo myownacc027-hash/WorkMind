@@ -20,6 +20,7 @@ _RETRYABLE_TRANSPORT = (
     httpx.NetworkError,
     httpx.RemoteProtocolError,
 )
+_RETRYABLE_EXCEPTIONS = (ResponseHandlingException,) + _RETRYABLE_TRANSPORT
 
 
 class QdrantWriteNotConfirmed(RuntimeError):
@@ -46,7 +47,7 @@ def _retry_mutation(action, request, *, point_ids) -> bool:
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             result = request()
-        except (ResponseHandlingException, *_RETRYABLE_TRANSPORT) as exc:
+        except _RETRYABLE_EXCEPTIONS as exc:
             if not _transport_failure(exc):
                 raise
             reason = str(exc)
@@ -113,17 +114,12 @@ def upsert_exact(client, *, collection: str, point_ids, vectors, payloads) -> No
 def delete_exact(client, *, collection: str, point_ids) -> None:
     if not point_ids:
         return
-    selector = models.PointIdsList(points=[str(point_id) for point_id in point_ids])
-    retried = _retry_mutation(
-        "delete",
-        lambda: client.delete(
-            collection_name=collection, points_selector=selector, wait=True,
-            ordering=models.WriteOrdering.STRONG,
-        ),
-        point_ids=point_ids,
+    # Reindexing may reuse deleted IDs. Do not retry an uncertain delete:
+    # a late copy of that request could otherwise delete newly written points.
+    result = client.delete(
+        collection_name=collection,
+        points_selector=models.PointIdsList(points=[str(point_id) for point_id in point_ids]),
+        wait=True, ordering=models.WriteOrdering.STRONG,
     )
-    if retried and client.retrieve(
-        collection_name=collection, ids=selector.points,
-        with_payload=False, with_vectors=False,
-    ):
-        raise QdrantWriteNotConfirmed("Deleted points still exist after retry")
+    if not _completed_update(result, action="delete"):
+        raise QdrantWriteNotConfirmed("Delete did not complete")
