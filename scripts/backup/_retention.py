@@ -83,6 +83,9 @@ def inventory(root: Path, *, protected=()) -> dict:
     # A malformed/unknown checkpoint blocks deletion rather than guessing.
     entries = sorted(root.iterdir(), key=lambda p: p.name.casefold())
     for item in entries:
+        if item.name.startswith("Checkpoint-") and item.name.endswith(".partial"):
+            if not (root / item.name.removesuffix(".partial") / "checkpoint.json").is_file():
+                blocked.append(f"Unresolved compound checkpoint marker: {item.name}")
         if item.name.startswith("Checkpoint-") and not item.name.endswith(".partial"):
             try:
                 ordinary_path(item, directory=True)
@@ -121,6 +124,10 @@ def inventory(root: Path, *, protected=()) -> dict:
                 reasons[item.name] = "partial backup retained"
                 continue
             manifest = read_json(item / "manifest.json")
+            if (manifest.get("dependencies") not in (None, [])
+                    or any(key in manifest for key in ("base_cas_backup", "base_backup", "base_manifest_sha256"))):
+                blocked.append(f"Unknown archive dependencies: {item.name}")
+                continue
             # Full verification here includes every CAS hash, not merely
             # a trusted flag or an old verification receipt.
             if not verify_backup(item, verify_all_hashes=True):
@@ -244,6 +251,8 @@ def rotate_locked(root: Path, *, trigger_free_bytes: int, target_free_bytes: int
         "deleted": [],
     }
     if not apply or plan["blocked"]:
+        if plan["blocked"]:
+            report["status"] = "blocked"
         return report
     survivor = state["verified"][0]
     for candidate in plan["candidates"]:
