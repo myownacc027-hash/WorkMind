@@ -119,8 +119,11 @@ function Read-AttachmentStates {
 }
 
 function Assert-Idle {
+    if (Test-Path -LiteralPath (Join-Path $cfg.run 'attachment-recovery-in-progress.json')) {
+        throw 'Обнаружена незавершенная процедура восстановления вложений. Требуется проверка.'
+    }
     $writers = @(Get-CimInstance Win32_Process | Where-Object {
-        $_.ProcessId -ne $PID -and $_.CommandLine -match 'workmind-(history-import|attachments-worker|attachments-backfill|worker|outlook|sync-now|documents-import|documents-reprocess|knowledge-import|knowledge-extract-now)\.exe|apps\.(history_importer\.(main|inventory)|attachment_processor\.(main|backfill|benchmark_[a-z_]+)|processing_worker\.main|outlook_collector\.main|sync_runner\.main|document_ingestion\.(main|reprocess)|knowledge_extraction_cli\.worker)|_backup_engine\.py|run_mail_first\.ps1'
+        $_.ProcessId -ne $PID -and $_.CommandLine -match 'workmind-(history-import|attachments-worker|attachments-backfill|worker|outlook|sync-now|documents-import|documents-reprocess|knowledge-import|knowledge-extract-now)\.exe|apps\.(history_importer\.(main|inventory)|attachment_processor\.(main|backfill|recover_claimed|benchmark_[a-z_]+)|processing_worker\.main|outlook_collector\.main|sync_runner\.main|document_ingestion\.(main|reprocess)|knowledge_extraction_cli\.worker)|_backup_engine\.py|run_mail_first\.ps1'
     })
     if ($writers.Count -gt 0) {
         $writers | Select-Object ProcessId, Name | Out-Host
