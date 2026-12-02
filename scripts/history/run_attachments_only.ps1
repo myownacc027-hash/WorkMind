@@ -288,6 +288,12 @@ function Watch-Session {
                 Write-Host ('Прогресс очереди:                  {0:N2}%' -f (100.0*$queue.completed/$queue.total))
             }
             Write-Host 'Завершенное задание не обязательно означает индексирование текста.'
+            try {
+                $attachmentStates = Read-AttachmentStates
+                Write-Host ('Поврежденные вложения без индекса: {0:N0}' -f [long]$attachmentStates.corrupt)
+            } catch {
+                Write-Host 'Сводка состояний вложений временно недоступна.'
+            }
             if ($session) {
                 $statusNames = @{
                     RUNNING='работает'; PAUSED='приостановлено';
@@ -301,6 +307,9 @@ function Watch-Session {
                 Write-Host ''
                 Write-Host ('Сеанс: ' + $label)
                 Write-Host ('Проход: ' + $session.pass)
+                if ($null -ne $session.monitoring_warnings) {
+                    Write-Host ('Предупреждения мониторинга (завершенные проходы): ' + $session.monitoring_warnings)
+                }
                 $advanced = [long]$queue.completed - [long]$session.baseline_completed
                 if ($advanced -ge 0 -and $queue.total -eq $session.baseline_total) {
                     Write-Host ('Завершено за этот сеанс:           {0:N0}' -f $advanced)
@@ -418,7 +427,7 @@ try {
         version=1; status='RUNNING'; runner_pid=$PID; worker_pid=$null;
         started_utc=[DateTimeOffset]::UtcNow.ToString('o'); updated_utc=$null;
         baseline_total=[long]$queue.total; baseline_completed=[long]$queue.completed;
-        pass=0; pass_started_utc=$null; logs=$sessionDir; message='';
+        pass=0; pass_started_utc=$null; logs=$sessionDir; message=''; monitoring_warnings=0;
     }
     Save-State
     Log ('Начата обработка вложений. Ожидают: ' + $queue.pending)
@@ -460,6 +469,10 @@ try {
         $advanced = [long]$queue.completed - [long]$before.completed
         if ($worker.totals.failed -ne 0 -or $queue.total -ne $before.total -or
             $null -eq $worker.totals.completed -or $null -eq $worker.totals.failed -or
+            $null -eq $worker.totals.claimed -or $null -eq $worker.remaining_jobs -or
+            $null -eq $worker.monitoring_warnings -or
+            $worker.monitoring_warnings -lt 0 -or $worker.monitoring_warnings -gt $worker.totals.batches -or
+            $worker.totals.claimed -ne $worker.totals.completed -or
             $advanced -ne [long]$worker.totals.completed -or
             $queue.pending -ne [long]$worker.remaining_jobs -or
             ($before.pending - $queue.pending) -ne $advanced -or
@@ -467,6 +480,7 @@ try {
             throw 'Ошибки или несогласованный прогресс прохода. Автоматический повтор не выполняется.'
         }
         if ($worker.monitoring_warnings -gt 0) {
+            $state.monitoring_warnings = [long]$state.monitoring_warnings + [long]$worker.monitoring_warnings
             Log ('Предупреждения мониторинга за проход: ' + $worker.monitoring_warnings)
             Check-Index
             $lastCheck = [long]$queue.completed
