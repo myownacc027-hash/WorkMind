@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,8 @@ from scripts.backup._safety import (
 )
 from scripts.backup._snapshot import backup_snapshot, cleanup_owned_snapshot
 from scripts.backup._verify_engine import verify_backup
+from scripts.backup._space import GIB, plan_space, assert_budget, check_free, volume_key
+from scripts.backup._retention import MANAGED_BY, rotate_locked
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -195,7 +199,7 @@ def enable_task() -> None:
 # PostgreSQL backup
 # ---------------------------------------------------------------------------
 
-def backup_postgres(backup_dir: Path) -> dict[str, Any]:
+def backup_postgres(backup_dir: Path, *, check_space=lambda _: None) -> dict[str, Any]:
     """Run pg_dump -Fc inside docker container, save to backup_dir/postgres/."""
     pg_dir = backup_dir / "postgres"
     pg_dir.mkdir(parents=True, exist_ok=True)
@@ -211,15 +215,33 @@ def backup_postgres(backup_dir: Path) -> dict[str, Any]:
         POSTGRES_CONTAINER,
         "pg_dump", "-U", DB_USER, "-Fc", DB_NAME,
     ]
-    with dump_file.open("wb") as fh:
-        result = subprocess.run(
-            cmd, stdout=fh, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL
+    # Stream binary stdout to enforce a free-space floor during the dump.
+    with tempfile.TemporaryFile() as err, dump_file.open("xb") as fh:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL
         )
-
-    if result.returncode != 0:
-        stderr = result.stderr.decode("utf-8", errors="replace")
-        dump_file.unlink(missing_ok=True)
-        raise RuntimeError(f"pg_dump failed (exit {result.returncode}): {stderr}")
+        try:
+            assert proc.stdout is not None
+            with proc.stdout:
+                while block := proc.stdout.read(8 * 1024 * 1024):
+                    check_space(len(block))
+                    fh.write(block)
+            code = proc.wait()
+            fh.flush()
+            os.fsync(fh.fileno())
+        except BaseException:
+            if proc.poll() is None:
+                # Only this backup subprocess, never a DB server or writer.
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            raise
+        if code != 0:
+            err.seek(0)
+            raise RuntimeError(f"pg_dump failed (exit {code}): {err.read().decode('utf-8', errors='replace')}")
 
     dump_size = dump_file.stat().st_size
     if dump_size < 1024:
@@ -281,6 +303,7 @@ def backup_cas(
     cas_root: Path,
     *,
     verify_hashes: bool = True,
+    check_space=lambda _: None,
 ) -> dict[str, Any]:
     """
     Copy CAS objects to backup_dir/cas/objects/aa/bb/<sha256>.
@@ -307,6 +330,7 @@ def backup_cas(
         require(bool(_SHA256_RE.fullmatch(src.name)) and rel.parts == (src.name[:2], src.name[2:4], src.name),
                 f"Invalid CAS object path: {rel}")
         # Copy
+        check_space(src.stat().st_size)
         shutil.copy2(src, dst)
         size = dst.stat().st_size
 
@@ -441,12 +465,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--no-verify-cas", action="store_true",
-        help="Skip SHA-256 verification of CAS files after copy (faster, less safe).",
+        help="Skip duplicate per-file hash during copy; final full verification remains mandatory.",
     )
     parser.add_argument(
         "--skip-qdrant", action="store_true",
         help="Skip Qdrant snapshot (use if Qdrant is unavailable).",
     )
+    parser.add_argument("--docker-data-path", default=os.environ.get("WORKMIND_DOCKER_DATA_PATH"),
+                        help="Actual local Docker host data disk (VHDX file or directory)")
+    parser.add_argument("--reserve-gib", type=int, default=100)
+    parser.add_argument("--auto-retention", action="store_true",
+                        help="Explicit opt-in to guarded managed backup deletion")
+    parser.add_argument("--protect", action="append", default=[])
     args = parser.parse_args(argv)
 
     backup_root = Path(args.backup_root).absolute()
@@ -496,6 +526,9 @@ def _run_backup(args, backup_root: Path) -> int:
     manifest: dict[str, Any] = {
         "format_version": FORMAT_VERSION,
         "backup_kind": "rebuild_required" if args.skip_qdrant else "full",
+        "managed_by": MANAGED_BY,
+        "backup_id": str(uuid.uuid4()),
+        "dependencies": [],
         "status": "verifying",
         "created_at": utc_now_iso(),
         "workmind_version": WORKMIND_VERSION,
@@ -509,6 +542,7 @@ def _run_backup(args, backup_root: Path) -> int:
 
     backup_dir.mkdir(parents=False, exist_ok=False)
     task_was_disabled = False
+    safe_to_resume = False
 
     try:
         # 1. Wait for any running sync, then disable scheduler
@@ -520,14 +554,68 @@ def _run_backup(args, backup_root: Path) -> int:
         if not args.skip_qdrant:
             manifest["index_check"] = check_index(project_root)
 
+        # Peak allocation estimate includes both the host snapshot and
+        # its downloaded copy. Never use guest WSL free space as host space.
+        require(args.docker_data_path, "Specify --docker-data-path or WORKMIND_DOCKER_DATA_PATH")
+        require(args.reserve_gib >= 10, "Disk reserve must be at least 10 GiB")
+        docker_path = Path(args.docker_data_path).resolve(strict=True)
+        require(docker_path.is_dir() or docker_path.suffix.lower() == ".vhdx",
+                "Docker data path must be a directory or VHDX file")
+        reserve = args.reserve_gib * GIB
+        actual_cas = cas_root.resolve(strict=True)
+        require(not (backup_root == actual_cas or backup_root.is_relative_to(actual_cas)
+                     or actual_cas.is_relative_to(backup_root)), "Backup root overlaps live CAS")
+        require(not (docker_path == backup_root or docker_path.is_relative_to(backup_root)),
+                "Backup root contains live Docker data")
+        if args.auto_retention:
+            require(not str(backup_root).startswith("\\\\"), "Network-share deletion not enabled")
+        pg_bytes = int(_pg_query("SELECT pg_database_size(current_database());") or "-1")
+        require(pg_bytes > 0, "Cannot estimate PostgreSQL backup size")
+        cas_bytes = sum(p.stat().st_size for p in tree_files(actual_cas))
+        qdrant_bytes = 0
+        if not args.skip_qdrant:
+            output = subprocess.check_output(
+                ["docker", "exec", "workmind-qdrant", "du", "-sk", "/qdrant/storage"],
+                stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600,
+            )
+            qdrant_bytes = int(output.split()[0]) * 1024
+            require(qdrant_bytes > 0, "Cannot estimate Qdrant snapshot size")
+        # Estimates deliberately include headroom, not a guarantee of
+        # VHDX growth. Actual free space is checked during stream/copy.
+        requirements = [
+            (backup_root, pg_bytes * 12 // 10 + cas_bytes + qdrant_bytes * 13 // 10),
+            (docker_path, 2 * qdrant_bytes + 5 * GIB),
+            (actual_cas, 0),
+        ]
+        check_free(Path(tempfile.gettempdir()), 0, 20 * GIB)
+        report = plan_space(requirements, reserve_bytes=reserve)
+        logger.info("Backup peak-space estimate: %s", report)
+        low = [item for item in report if item["shortfall"]]
+        if low and args.auto_retention:
+            key = str(volume_key(backup_root))
+            require(all(item["volume"] == key for item in low),
+                    "Rotation on the backup volume cannot resolve another volume's shortage")
+            needed = max(item["required"] for item in low)
+            rotation = rotate_locked(backup_root, trigger_free_bytes=needed,
+                                     target_free_bytes=needed, apply=True, protected=args.protect)
+            logger.info("Pre-backup retention: %s", rotation)
+        assert_budget(requirements, reserve_bytes=reserve)
+
+        def guard_space(allocation):
+            check_free(backup_root, allocation, reserve)
+            check_free(docker_path, 0, reserve)
+            check_free(actual_cas, 0, reserve)
+            check_free(Path(tempfile.gettempdir()), 0, 20 * GIB)
+
         # 2. PostgreSQL
-        pg_info = backup_postgres(backup_dir)
+        pg_info = backup_postgres(backup_dir, check_space=guard_space)
         manifest["postgres"] = pg_info
         manifest["alembic_revision"] = pg_info.get("alembic_revision", "")
 
         # 3. CAS
         cas_info = backup_cas(
-            backup_dir, cas_root, verify_hashes=not args.no_verify_cas
+            backup_dir, actual_cas, verify_hashes=not args.no_verify_cas,
+            check_space=guard_space
         )
         manifest["cas"] = cas_info
 
@@ -545,10 +633,13 @@ def _run_backup(args, backup_root: Path) -> int:
             manifest["qdrant"] = backup_qdrant(
                 backup_dir, qdrant_url, qdrant_collection,
                 points_count=manifest["index_check"]["database_indexed_chunks"],
+                check_space=guard_space,
             )
             require(check_index(project_root) == manifest["index_check"],
                     "Index changed during backup")
 
+        guard_space(0)
+        check_no_unresolved_operations(settings)
         # 5. Metadata
         write_metadata(
             backup_dir,
@@ -560,15 +651,11 @@ def _run_backup(args, backup_root: Path) -> int:
         # 6. Write manifest (no secrets)
         manifest_path = backup_dir / "manifest.json"
         write_json_exclusive(manifest_path, manifest)
-        require(verify_backup(backup_dir, verify_all_hashes=not args.no_verify_cas,
+        require(verify_backup(backup_dir, verify_all_hashes=True,
                               allow_rebuild=args.skip_qdrant, _allow_partial=True),
                 "Backup verification failed")
-        if args.no_verify_cas:
-            manifest["status"] = "unverified_cas"
-            # Do not advertise a skipped CAS hash check as a verified copy.
-            logger.warning("CAS hashes skipped; backup is not eligible for automatic retention")
-        else:
-            manifest["status"] = "verified"
+        manifest["cas"]["verified_sha256"] = True
+        manifest["status"] = "verified"
         manifest_temp = backup_dir / "manifest.verified.tmp"
         write_json_exclusive(manifest_temp, manifest)
         os.replace(manifest_temp, manifest_path)
@@ -576,14 +663,14 @@ def _run_backup(args, backup_root: Path) -> int:
         # 7. Publish only after verification. Retain the temporary server
         # snapshot until the complete local copy has been published.
         partial_marker.unlink()
-        if not args.skip_qdrant and not args.no_verify_cas:
+        if not args.skip_qdrant:
             try:
                 cleanup_owned_snapshot(backup_dir, qdrant_url, manifest["qdrant"])
             except Exception as exc:
                 logger.warning("Verified backup saved; server snapshot cleanup needs review: %s", exc)
 
         logger.info("=" * 60)
-        logger.info("BACKUP COMPLETE: %s", backup_dir)
+        logger.info("BACKUP COMPLETE (%s): %s", manifest["backup_kind"], backup_dir)
         logger.info(
             "  PostgreSQL: %.1f MB", manifest["postgres"]["size"] / 1_048_576
         )
@@ -598,6 +685,21 @@ def _run_backup(args, backup_root: Path) -> int:
             manifest["qdrant"].get("status", "?"),
         )
         logger.info("=" * 60)
+        if args.auto_retention and not args.skip_qdrant:
+            try:
+                rotation = rotate_locked(
+                    backup_root, trigger_free_bytes=reserve,
+                    target_free_bytes=reserve + 20 * GIB, apply=True,
+                    normal_rotation=True, protected=args.protect,
+                )
+                logger.info("Post-backup retention: %s", rotation)
+                if rotation["status"] in ("blocked", "insufficient"):
+                    return 2
+            except Exception as exc:
+                logger.error("BACKUP VERIFIED; RETENTION NEEDS REVIEW: %s", exc)
+                return 2
+        guard_space(0)
+        safe_to_resume = not args.skip_qdrant
         return 0
 
     except Exception as exc:
@@ -611,8 +713,10 @@ def _run_backup(args, backup_root: Path) -> int:
         return 1
 
     finally:
-        if task_was_disabled:
+        if task_was_disabled and safe_to_resume:
             enable_task()
+        elif task_was_disabled:
+            logger.warning("Scheduled sync remains disabled until maintenance review")
 
 
 if __name__ == "__main__":
