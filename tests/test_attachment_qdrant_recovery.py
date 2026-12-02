@@ -192,3 +192,12 @@ def test_affected_scan_detects_nonadvancing_offset():
     ]
     with pytest.raises(AttachmentIntegrityError, match="Non-advancing"):
         recovery.affected_points(client, "test_only", {uuid.uuid4()}, max_points=5)
+
+
+def test_recovery_marker_blocks_even_direct_worker(tmp_path):
+    from apps.attachment_processor.worker import run_attachment_batch
+    (tmp_path / "attachment-recovery-in-progress.json").touch()
+    factory = Mock()
+    with pytest.raises(AttachmentIntegrityError, match="recovery marker"):
+        run_attachment_batch(factory, settings=SimpleNamespace(run_dir=tmp_path), batch_size=5)
+    factory.assert_not_called()
