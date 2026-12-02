@@ -32,7 +32,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $BackupPath,
 
-    [switch] $VerifyAllHashes
+    [switch] $VerifyAllHashes,
+    [switch] $AllowRebuild
 )
 
 Set-StrictMode -Version Latest
@@ -58,6 +59,7 @@ if (-not (Test-Path $BackupPath)) {
 
 $EngineArgs = @("--backup-path", $BackupPath)
 if ($VerifyAllHashes) { $EngineArgs += "--verify-all-hashes" }
+if ($AllowRebuild) { $EngineArgs += "--allow-rebuild" }
 
 Write-Host ""
 Write-Host "======================================================" -ForegroundColor Cyan
