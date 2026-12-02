@@ -443,7 +443,7 @@ def run_attachment_batch(
             .where(
                 ProcessingJob.job_type == "index_attachment",
                 ProcessingJob.source_type == "attachment",
-                ProcessingJob.status.in_(("processing", "error")),
+                ProcessingJob.status.not_in(("pending", "completed")),
             )
             .limit(1)
         )
