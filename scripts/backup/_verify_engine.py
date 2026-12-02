@@ -1,243 +1,124 @@
-"""
-WorkMind Verify Engine (_verify_engine.py)
+"""Read-only verification of WorkMind recovery points.
 
-Read-only verification of a completed backup.
-Exits 0 on PASS, 1 on FAIL.
+Full backup is the default. Explicit rebuild-only backups require
+--allow-rebuild; a failed or missing snapshot never counts as full.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import logging
-import re
 import sys
 from pathlib import Path
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    datefmt="%H:%M:%S",
-    stream=sys.stdout,
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.backup._safety import (
+    SHA256, backup_root_lock, ordinary_path, read_json, require,
+    safe_child, safe_root, sha256_file, tree_files,
 )
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s",
+                    datefmt="%H:%M:%S", stream=sys.stdout)
 logger = logging.getLogger("workmind.verify")
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+def _integer(value, field: str, *, minimum: int = 0) -> int:
+    require(type(value) is int and value >= minimum, f"Invalid {field}")
+    return value
 
 
-def sha256_file(path: Path, *, chunk_size: int = 8 * 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while block := fh.read(chunk_size):
-            digest.update(block)
-    return digest.hexdigest()
+def _check_file(root: Path, relative, size, checksum) -> Path:
+    path = safe_child(root, relative)
+    require(isinstance(checksum, str) and bool(SHA256.fullmatch(checksum)),
+            f"Missing or invalid SHA-256: {relative}")
+    require(path.stat().st_size == _integer(size, relative + " size", minimum=1),
+            f"Size mismatch: {relative}")
+    require(sha256_file(path) == checksum, f"SHA-256 mismatch: {relative}")
+    logger.info("OK    %s", relative)
+    return path
 
 
-def _fail(msg: str) -> None:
-    logger.error("FAIL  %s", msg)
-
-
-def _ok(msg: str) -> None:
-    logger.info("OK    %s", msg)
-
-
-def verify_backup(backup_path: Path, *, verify_all_hashes: bool = False) -> bool:
-    """Return True if backup passes all checks."""
-    passed = True
-
-    # ------------------------------------------------------------------ #
-    # 1. Manifest                                                          #
-    # ------------------------------------------------------------------ #
-    manifest_file = backup_path / "manifest.json"
-    if not manifest_file.exists():
-        _fail("manifest.json missing")
-        return False
-
+def verify_backup(backup_path: Path, *, verify_all_hashes: bool = False,
+                  allow_rebuild: bool = False, _allow_partial: bool = False) -> bool:
     try:
-        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except Exception as e:
-        _fail(f"manifest.json parse error: {e}")
-        return False
+        root = safe_root(backup_path)
+        marker = root.parent / (root.name + ".partial")
+        require(_allow_partial or not (marker.exists() or marker.is_symlink()),
+                "Backup has .partial marker")
+        manifest = read_json(root / "manifest.json")
+        require(manifest.get("format_version") in (1, 2), "Unknown backup format")
+        require(manifest.get("status", "verified") == "verified" or
+                (_allow_partial and manifest.get("status") == "verifying"),
+                "Backup manifest does not confirm completion")
+        pg = manifest["postgres"]
+        require(pg["dump_file"] == "postgres/workmind.dump" and pg["format"] == "custom",
+                "Unexpected PostgreSQL dump format or path")
+        dump = _check_file(root, pg["dump_file"], pg["size"], pg["sha256"])
+        with dump.open("rb") as handle:
+            require(handle.read(5) == b"PGDMP", "Invalid custom dump header")
 
-    _ok(f"manifest.json present  format_version={manifest.get('format_version')}")
-    logger.info(
-        "     created_at=%s  workmind=%s  alembic=%s",
-        manifest.get("created_at"),
-        manifest.get("workmind_version"),
-        manifest.get("alembic_revision"),
-    )
-
-    # ------------------------------------------------------------------ #
-    # 2. PostgreSQL dump                                                   #
-    # ------------------------------------------------------------------ #
-    pg_info = manifest.get("postgres", {})
-    dump_rel = pg_info.get("dump_file", "postgres/workmind.dump")
-    dump_file = backup_path / dump_rel
-
-    if not dump_file.exists():
-        _fail(f"PostgreSQL dump missing: {dump_file}")
-        passed = False
-    else:
-        expected_sha = pg_info.get("sha256", "")
-        actual_sha = sha256_file(dump_file)
-        if expected_sha and actual_sha != expected_sha:
-            _fail(
-                f"PostgreSQL dump SHA-256 mismatch: "
-                f"expected={expected_sha[:16]}…  actual={actual_sha[:16]}…"
-            )
-            passed = False
-        else:
-            size = dump_file.stat().st_size
-            _ok(
-                f"PostgreSQL dump OK  size={size // 1_048_576} MB  "
-                f"sha256={actual_sha[:16]}…"
-            )
-
-    # ------------------------------------------------------------------ #
-    # 3. CAS                                                               #
-    # ------------------------------------------------------------------ #
-    cas_info = manifest.get("cas", {})
-    expected_objects = cas_info.get("objects", 0)
-    expected_bytes = cas_info.get("bytes", 0)
-
-    cas_root = backup_path / "cas" / "objects"
-    if not cas_root.exists():
-        _fail("CAS directory missing: cas/objects/")
-        passed = False
-    else:
-        all_cas_files = [p for p in cas_root.rglob("*") if p.is_file()]
-        actual_objects = len(all_cas_files)
-        actual_bytes = sum(p.stat().st_size for p in all_cas_files)
-
-        if actual_objects != expected_objects:
-            _fail(
-                f"CAS file count mismatch: "
-                f"expected={expected_objects}  actual={actual_objects}"
-            )
-            passed = False
-        else:
-            _ok(f"CAS file count OK: {actual_objects} objects")
-
-        if actual_bytes != expected_bytes:
-            _fail(
-                f"CAS total bytes mismatch: "
-                f"expected={expected_bytes}  actual={actual_bytes}"
-            )
-            passed = False
-        else:
-            _ok(f"CAS total bytes OK: {actual_bytes // 1_048_576} MB")
-
-        # Path/hash consistency: filename must equal sha256 of content
-        hash_errors = 0
-        hash_checked = 0
-        for p in all_cas_files:
-            leaf = p.name
-            if not _SHA256_RE.fullmatch(leaf):
-                _fail(f"CAS file with non-SHA256 name: {p}")
-                hash_errors += 1
-                passed = False
-                continue
-
+        cas = manifest["cas"]
+        require(cas.get("directory") == "cas/objects", "Unexpected CAS path")
+        cas_root = safe_child(root, "cas/objects", directory=True)
+        count = size = 0
+        for file in tree_files(cas_root):
+            digest = file.name
+            require(bool(SHA256.fullmatch(digest))
+                    and file.relative_to(cas_root).parts == (digest[:2], digest[2:4], digest),
+                    f"Invalid CAS path: {file}")
+            count += 1
+            size += file.stat().st_size
             if verify_all_hashes:
-                actual = sha256_file(p)
-                if actual != leaf:
-                    _fail(f"CAS hash mismatch: {p.relative_to(cas_root)}")
-                    hash_errors += 1
-                    passed = False
-                hash_checked += 1
+                require(sha256_file(file) == digest, f"CAS SHA-256 mismatch: {file}")
+        require(count == _integer(cas["objects"], "CAS objects"), "CAS object count mismatch")
+        require(size == _integer(cas["bytes"], "CAS bytes"), "CAS byte count mismatch")
+        logger.info("OK    CAS: %d files, %d bytes; full hashes=%s", count, size, verify_all_hashes)
 
-        if verify_all_hashes:
-            if hash_errors == 0:
-                _ok(f"CAS SHA-256 verified: {hash_checked} files")
-            else:
-                _fail(f"CAS SHA-256 errors: {hash_errors}")
+        q = manifest["qdrant"]
+        if q.get("status") == "ok":
+            snap = q["snapshot_file"]
+            require(isinstance(snap, str) and snap.startswith("qdrant/")
+                    and snap.count("/") == 1 and snap.endswith(".snapshot"),
+                    "Unexpected Qdrant snapshot path")
+            _integer(q["points_count"], "Qdrant points")
+            _check_file(root, snap, q["snapshot_size"], q["snapshot_sha256"])
+            if manifest.get("format_version") == 2:
+                require(manifest.get("backup_kind") == "full", "Full backup kind mismatch")
+                require(manifest["index_check"]["database_indexed_chunks"] == q["points_count"]
+                        and manifest["index_check"]["qdrant_points_count"] == q["points_count"]
+                        and manifest["index_check"]["ok"] is True,
+                        "Backup index check mismatch")
+        elif allow_rebuild and q.get("status") == "skipped_by_flag":
+            require(not q.get("snapshot_file"), "Unexpected snapshot in rebuild-only backup")
+            if manifest.get("format_version") == 2:
+                require(manifest.get("backup_kind") == "rebuild_required", "Backup kind mismatch")
+            logger.info("NOTE  REBUILD REQUIRED: explicitly skipped Qdrant snapshot")
         else:
-            _ok("CAS filename/path structure OK (use --verify-all-hashes for full SHA-256 check)")
+            raise RuntimeError("Full backup requires a verified Qdrant snapshot")
 
-    # ------------------------------------------------------------------ #
-    # 4. Qdrant snapshot (if present)                                      #
-    # ------------------------------------------------------------------ #
-    qdrant_info = manifest.get("qdrant", {})
-    snap_rel = qdrant_info.get("snapshot_file")
-    if snap_rel:
-        snap_file = backup_path / snap_rel
-        if not snap_file.exists():
-            _fail(f"Qdrant snapshot missing: {snap_file}")
-            passed = False
-        else:
-            expected_sha = qdrant_info.get("snapshot_sha256", "")
-            actual_sha = sha256_file(snap_file)
-            if expected_sha and actual_sha != expected_sha:
-                _fail(
-                    f"Qdrant snapshot SHA-256 mismatch: "
-                    f"expected={expected_sha[:16]}…  actual={actual_sha[:16]}…"
-                )
-                passed = False
-            else:
-                size = snap_file.stat().st_size
-                _ok(
-                    f"Qdrant snapshot OK  size={size // 1_048_576} MB  "
-                    f"sha256={actual_sha[:16]}…"
-                )
-    else:
-        status = qdrant_info.get("status", "?")
-        logger.info("NOTE  Qdrant snapshot not present (status=%s) — rebuild from source of truth", status)
-
-    # ------------------------------------------------------------------ #
-    # 5. Metadata files                                                    #
-    # ------------------------------------------------------------------ #
-    for mf in ["metadata/git.txt", "metadata/alembic.txt", "metadata/environment.json"]:
-        p = backup_path / mf
-        if not p.exists():
-            _fail(f"Metadata file missing: {mf}")
-            passed = False
-        else:
-            _ok(f"Metadata present: {mf}")
-
-    # ------------------------------------------------------------------ #
-    # 6. No .partial marker                                                #
-    # ------------------------------------------------------------------ #
-    backup_name = backup_path.name
-    partial_marker = backup_path.parent / f"{backup_name}.partial"
-    if partial_marker.exists():
-        _fail("Backup has .partial marker — it did not complete successfully")
-        passed = False
-    else:
-        _ok("No .partial marker — backup completed")
-
-    return passed
+        for relative in ("metadata/git.txt", "metadata/alembic.txt", "metadata/environment.json"):
+            safe_child(root, relative)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        logger.error("FAIL  %s", exc)
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Verify a WorkMind backup (read-only)"
-    )
+    parser = argparse.ArgumentParser(description="Verify a WorkMind backup")
     parser.add_argument("--backup-path", required=True)
-    parser.add_argument(
-        "--verify-all-hashes", action="store_true",
-        help="Compute SHA-256 of every CAS file (slow for large CAS).",
-    )
+    parser.add_argument("--verify-all-hashes", action="store_true")
+    parser.add_argument("--allow-rebuild", action="store_true",
+                        help="Accept an explicitly created rebuild-only backup")
     args = parser.parse_args(argv)
-
-    backup_path = Path(args.backup_path)
-    if not backup_path.exists():
-        logger.error("Backup path not found: %s", backup_path)
-        return 1
-
-    logger.info("=" * 60)
-    logger.info("WorkMind Backup Verification")
-    logger.info("  Path: %s", backup_path)
-    logger.info("=" * 60)
-
-    ok = verify_backup(backup_path, verify_all_hashes=args.verify_all_hashes)
-
-    logger.info("=" * 60)
-    if ok:
-        logger.info("BACKUP VERIFY: PASS")
-    else:
-        logger.error("BACKUP VERIFY: FAIL")
-    logger.info("=" * 60)
-
+    path = Path(args.backup_path).absolute()
+    try:
+        with backup_root_lock(path.parent):
+            ok = verify_backup(path, verify_all_hashes=args.verify_all_hashes,
+                               allow_rebuild=args.allow_rebuild)
+    except (OSError, RuntimeError) as exc:
+        logger.error("FAIL  %s", exc)
+        ok = False
+    logger.info("BACKUP VERIFY: %s", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
 
