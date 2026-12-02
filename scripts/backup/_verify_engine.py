@@ -46,7 +46,8 @@ def verify_backup(backup_path: Path, *, verify_all_hashes: bool = False,
                 "Backup has .partial marker")
         manifest = read_json(root / "manifest.json")
         require(manifest.get("format_version") in (1, 2), "Unknown backup format")
-        require(manifest.get("status", "verified") == "verified" or
+        default_status = "verified" if manifest.get("format_version") == 1 else None
+        require(manifest.get("status", default_status) == "verified" or
                 (_allow_partial and manifest.get("status") == "verifying"),
                 "Backup manifest does not confirm completion")
         pg = manifest["postgres"]
@@ -73,6 +74,11 @@ def verify_backup(backup_path: Path, *, verify_all_hashes: bool = False,
         require(size == _integer(cas["bytes"], "CAS bytes"), "CAS byte count mismatch")
         logger.info("OK    CAS: %d files, %d bytes; full hashes=%s", count, size, verify_all_hashes)
 
+        if manifest.get("format_version") == 2:
+            require(_integer(cas["db_references_checked"], "CAS references") <= count,
+                    "CAS reference count exceeds archive inventory")
+            if not _allow_partial:
+                require(cas.get("verified_sha256") is True, "CAS full hash verification not recorded")
         q = manifest["qdrant"]
         if q.get("status") == "ok":
             snap = q["snapshot_file"]
