@@ -386,6 +386,16 @@ def check_index(project_root: Path) -> dict:
     )
     require(result.returncode == 0, "WorkMind index check failed: " + result.stderr[-2000:])
     info = json.loads(result.stdout)
+    # Collection info can be approximate; independently require exact count.
+    from packages.common.config import get_settings
+    from packages.search.qdrant import get_qdrant_client
+    client = get_qdrant_client(timeout=630)
+    try:
+        exact = client.count(collection_name=get_settings().qdrant_collection,
+                             exact=True, timeout=600).count
+    finally:
+        client.close()
+    require(exact == info.get("database_indexed_chunks"), "Exact Qdrant count mismatch")
     require(info.get("ok") is True
             and type(info.get("database_indexed_chunks")) is int
             and info["database_indexed_chunks"] == info.get("qdrant_points_count"),
@@ -411,6 +421,22 @@ def assert_idle_writers() -> None:
     )
     result = run_ps(command, timeout=60)
     require(result.returncode == 0, "Other WorkMind writers or enabled tasks: " + result.stdout + result.stderr)
+
+
+def check_cas_references(cas_root: Path) -> int:
+    raw = _pg_query("SELECT COALESCE(json_agg(json_build_array(sha256,size_bytes)),'[]'::json) FROM stored_objects;")
+    require(raw is not None, "Cannot read PostgreSQL CAS inventory")
+    rows = json.loads(raw)
+    require(isinstance(rows, list), "Invalid CAS inventory")
+    seen = set()
+    for digest, size in rows:
+        require(isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
+                and type(size) is int and size >= 0 and digest not in seen,
+                "Invalid stored object metadata")
+        seen.add(digest)
+        file = cas_root / digest[:2] / digest[2:4] / digest
+        require(file.is_file() and file.stat().st_size == size, "Referenced CAS object missing or size mismatch")
+    return len(seen)
 
 
 def check_no_unresolved_operations(settings) -> None:
@@ -568,6 +594,7 @@ def _run_backup(args, backup_root: Path) -> int:
         require(not (docker_path == backup_root or docker_path.is_relative_to(backup_root)),
                 "Backup root contains live Docker data")
         if args.auto_retention:
+            require(not args.skip_qdrant, "Automatic rotation requires a full backup")
             require(not str(backup_root).startswith("\\\\"), "Network-share deletion not enabled")
         pg_bytes = int(_pg_query("SELECT pg_database_size(current_database());") or "-1")
         require(pg_bytes > 0, "Cannot estimate PostgreSQL backup size")
@@ -618,6 +645,7 @@ def _run_backup(args, backup_root: Path) -> int:
             check_space=guard_space
         )
         manifest["cas"] = cas_info
+        manifest["cas"]["db_references_checked"] = check_cas_references(backup_dir / "cas" / "objects")
 
         # 4. Qdrant
         if args.skip_qdrant:
@@ -626,10 +654,11 @@ def _run_backup(args, backup_root: Path) -> int:
                 "status": "skipped_by_flag",
                 "rebuild_note": (
                     "Qdrant is a derived index. Rebuild with "
-                    "'python -m apps.indexer reindex' after restore."
+                    "the documented index-admin rebuild procedure after restore."
                 ),
             }
         else:
+            guard_space(0)
             manifest["qdrant"] = backup_qdrant(
                 backup_dir, qdrant_url, qdrant_collection,
                 points_count=manifest["index_check"]["database_indexed_chunks"],
