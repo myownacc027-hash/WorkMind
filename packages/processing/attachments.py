@@ -117,6 +117,8 @@ def _extract_pdf(path: Path, max_chars: int) -> ExtractionResult:
     if reader.is_encrypted:
         try:
             decrypted = reader.decrypt("")
+        except (OSError, MemoryError, ImportError, SystemError):
+            raise
         except Exception as exc:
             return ExtractionResult(
                 status="protected",
@@ -139,6 +141,8 @@ def _extract_pdf(path: Path, max_chars: int) -> ExtractionResult:
     for number, page in enumerate(reader.pages, start=1):
         try:
             page_text = page.extract_text() or ""
+        except (OSError, MemoryError, ImportError, SystemError):
+            raise
         except Exception as exc:
             page_text = f"[Ошибка чтения страницы {number}: {exc}]"
         page_text = _normalize(page_text)
@@ -263,7 +267,7 @@ def _extract_docx_ooxml(
             for member in candidates:
                 try:
                     lines = _word_xml_lines(archive.read(member))
-                except (KeyError, OSError, zipfile.BadZipFile):
+                except (KeyError, zipfile.BadZipFile):
                     continue
                 if not lines:
                     continue
@@ -302,6 +306,8 @@ def _extract_docx_ooxml(
                     "truncated": truncated,
                 },
             )
+    except (OSError, MemoryError, ImportError, SystemError):
+        raise
     except Exception as fallback_error:
         return ExtractionResult(
             status="corrupt",
@@ -361,6 +367,8 @@ def _extract_docx(path: Path, max_chars: int) -> ExtractionResult:
                 "fallback_used": False,
             },
         )
+    except (OSError, MemoryError, ImportError, SystemError):
+        raise
     except Exception as primary_error:
         return _extract_docx_ooxml(
             path,
@@ -656,6 +664,8 @@ def _extract_xlsx_ooxml(
                     else "XLSX package contains no readable cell values."
                 ),
             )
+    except (OSError, MemoryError, ImportError, SystemError):
+        raise
     except Exception as fallback_error:
         return ExtractionResult(
             status="corrupt",
@@ -765,6 +775,8 @@ def _extract_xlsx(path: Path, max_chars: int) -> ExtractionResult:
                 "fallback_used": False,
             },
         )
+    except (OSError, MemoryError, ImportError, SystemError):
+        raise
     except Exception as primary_error:
         return _extract_xlsx_ooxml(
             path,
@@ -803,6 +815,8 @@ def _extract_pptx(path: Path, max_chars: int) -> ExtractionResult:
             notes_text = _normalize(
                 slide.notes_slide.notes_text_frame.text or ""
             )
+        except (OSError, MemoryError, ImportError, SystemError):
+            raise
         except Exception:
             notes_text = ""
         if notes_text:
