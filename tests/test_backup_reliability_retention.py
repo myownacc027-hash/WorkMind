@@ -6,7 +6,7 @@ import io
 import json
 import shutil
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -195,7 +195,7 @@ def test_snapshot_lost_post_response_is_not_recreated(tmp_path, monkeypatch):
     payload = b"snapshot"
     row = {"name": "new.snapshot", "size": len(payload),
            "checksum": hashlib.sha256(payload).hexdigest(),
-           "creation_time": datetime.now(timezone.utc).isoformat()}
+           "creation_time": (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()}
     monkeypatch.setattr(snapshot, "inventory", Mock(side_effect=[{}, {row["name"]: row}]))
     post = Mock(side_effect=TimeoutError("lost reply"))
     monkeypatch.setattr(snapshot, "_json", post)
@@ -236,3 +236,82 @@ def test_unresolved_retention_journal_blocks_even_without_quarantine(archives, t
     plan = retention.choose_candidates(retention.inventory(tmp_path), pressure=True)
     assert plan["blocked"]
     assert not plan["candidates"]
+
+
+def test_download_retry_does_not_create_new_snapshot(tmp_path, monkeypatch):
+    payload = b"snapshot"
+    row = {"name": "new.snapshot", "size": len(payload),
+           "checksum": hashlib.sha256(payload).hexdigest(),
+           "creation_time": (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()}
+    monkeypatch.setattr(snapshot, "inventory", Mock(side_effect=[{}, {row["name"]: row}, {row["name"]: row}]))
+    post = Mock(return_value=row)
+    monkeypatch.setattr(snapshot, "_json", post)
+    calls = []
+    def download(url, row, directory, check_space):
+        calls.append(row["name"])
+        if len(calls) == 1:
+            (directory / (row["name"] + ".download.partial")).write_bytes(b"partial")
+            raise TimeoutError("read timeout")
+        assert not (directory / (row["name"] + ".download.partial")).exists()
+        target = directory / row["name"]
+        target.write_bytes(payload)
+        return target
+    monkeypatch.setattr(snapshot, "_download", download)
+    monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
+    info = snapshot.backup_snapshot(tmp_path, "http://localhost:6333", "test", points_count=7)
+    assert post.call_count == 1
+    assert calls == ["new.snapshot", "new.snapshot"]
+    assert info["snapshot_sha256"] == row["checksum"]
+
+
+def test_unknown_compound_partial_marker_blocks_deletion(archives, tmp_path):
+    (tmp_path / "Checkpoint-20261201-120000.partial").touch()
+    plan = retention.choose_candidates(retention.inventory(tmp_path), pressure=True)
+    assert plan["blocked"]
+    assert not plan["candidates"]
+
+
+def test_failed_full_backup_never_publishes_manifest_or_cleans_snapshot(tmp_path, monkeypatch):
+    from scripts.backup import _backup_engine as engine
+    from packages.common import config
+
+    root = tmp_path / "backups"
+    root.mkdir()
+    home = tmp_path / "live"
+    cas = home / "archive" / "objects"
+    cas.mkdir(parents=True)
+    docker = tmp_path / "docker"
+    docker.mkdir()
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(
+        workmind_home=home, run_dir=home / "run",
+        qdrant_url="http://localhost:6333", qdrant_collection="test",
+    ))
+    monkeypatch.setattr(engine, "get_git_info", lambda _: ("test", ""))
+    monkeypatch.setattr(engine, "wait_for_task_idle", lambda: None)
+    monkeypatch.setattr(engine, "disable_task", lambda: True)
+    monkeypatch.setattr(engine, "task_state", lambda: "1")
+    monkeypatch.setattr(engine, "assert_idle_writers", lambda: None)
+    monkeypatch.setattr(engine, "check_no_unresolved_operations", lambda _: None)
+    monkeypatch.setattr(engine, "check_index", lambda _: {"ok": True, "database_indexed_chunks": 1, "qdrant_points_count": 1})
+    monkeypatch.setattr(engine, "_pg_query", lambda _: "1024")
+    monkeypatch.setattr(engine.subprocess, "check_output", lambda *a, **k: b"1 /qdrant/storage")
+    monkeypatch.setattr(engine, "check_free", lambda *a, **k: None)
+    monkeypatch.setattr(engine, "plan_space", lambda *a, **k: [])
+    monkeypatch.setattr(engine, "assert_budget", lambda *a, **k: [])
+    monkeypatch.setattr(engine, "backup_postgres", lambda *a, **k: {"alembic_revision": "test"})
+    monkeypatch.setattr(engine, "backup_cas", lambda *a, **k: {"objects": 0})
+    monkeypatch.setattr(engine, "check_cas_references", lambda _: 0)
+    monkeypatch.setattr(engine, "backup_qdrant", Mock(side_effect=RuntimeError("snapshot unavailable")))
+    cleanup = Mock()
+    resume = Mock()
+    monkeypatch.setattr(engine, "cleanup_owned_snapshot", cleanup)
+    monkeypatch.setattr(engine, "enable_task", resume)
+    code = engine._run_backup(SimpleNamespace(
+        skip_qdrant=False, no_verify_cas=False, docker_data_path=str(docker),
+        reserve_gib=10, auto_retention=False, protect=[],
+    ), root)
+    assert code == 1
+    assert len(list(root.glob("*.partial"))) == 1
+    assert not list(root.glob("*/manifest.json"))
+    cleanup.assert_not_called()
+    resume.assert_not_called()
