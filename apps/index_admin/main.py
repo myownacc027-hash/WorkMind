@@ -17,6 +17,7 @@ from packages.database.models import (
     ExternalDocument,
 )
 from packages.database.session import SessionLocal
+from packages.database.read_retry import retry_database_read
 from packages.processing.embeddings import embed_texts
 from packages.search.indexer import ensure_collection, upsert_chunks
 from packages.search.qdrant import get_qdrant_client
@@ -39,37 +40,42 @@ def check(
     sample_size: int = typer.Option(200, min=1, max=5000),
 ) -> None:
     settings = get_settings()
-    with SessionLocal() as session:
-        indexed_rows = int(
-            session.scalar(
-                select(func.count())
-                .select_from(DocumentChunk)
-                .where(
-                    DocumentChunk.embedding_status == "indexed",
-                    DocumentChunk.qdrant_point_id.is_not(None),
-                )
-            )
-            or 0
-        )
-        sample = list(
-            session.execute(
-                select(
-                    DocumentChunk.id,
-                    DocumentChunk.qdrant_point_id,
-                    DocumentChunk.source_type,
-                    DocumentChunk.source_id,
-                )
-                .where(
-                    DocumentChunk.embedding_status == "indexed",
-                    DocumentChunk.qdrant_point_id.is_not(None),
-                )
-                .order_by(DocumentChunk.id)
-                .limit(sample_size)
-            ).all()
-        )
-
-    client = get_qdrant_client(timeout=150)
     read_retries = []
+    def read_db():
+        with SessionLocal() as session:
+            indexed_rows = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(DocumentChunk)
+                    .where(
+                        DocumentChunk.embedding_status == "indexed",
+                        DocumentChunk.qdrant_point_id.is_not(None),
+                    )
+                )
+                or 0
+            )
+            sample = list(
+                session.execute(
+                    select(
+                        DocumentChunk.id,
+                        DocumentChunk.qdrant_point_id,
+                        DocumentChunk.source_type,
+                        DocumentChunk.source_id,
+                    )
+                    .where(
+                        DocumentChunk.embedding_status == "indexed",
+                        DocumentChunk.qdrant_point_id.is_not(None),
+                    )
+                    .order_by(DocumentChunk.id)
+                    .limit(sample_size)
+                ).all()
+            )
+        return indexed_rows, sample
+
+    indexed_rows, sample = retry_database_read(
+        read_db, action="check_index_database", on_retry=read_retries.append,
+    )
+    client = get_qdrant_client(timeout=150)
     collection_exists = retry_qdrant_read(
         lambda: client.collection_exists(settings.qdrant_collection), action="check_collection",
         on_retry=read_retries.append,
