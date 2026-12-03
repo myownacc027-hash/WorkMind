@@ -459,6 +459,7 @@ def sync(
                 "failed": 0,
                 "indexed": 0,
                 "terminal": 0,
+                "deferred": 0,
                 "chunks": 0,
             }
             for _ in range(min(max_batches, 10)):
@@ -517,6 +518,10 @@ def sync(
                     f"{attachment_worker_failed} attachment "
                     "indexing job(s) failed during this run."
                 )
+            if attachment_totals["deferred"]:
+                warnings.append(
+                    f'{attachment_totals["deferred"]} attachment(s) deferred for parser review; not indexed.'
+                )
             if not queue_drained:
                 warnings.append(
                     "Mail indexing queue still contains work."
@@ -532,6 +537,7 @@ def sync(
                     attachment_save_failed,
                     worker_failed,
                     attachment_worker_failed,
+                    attachment_totals["deferred"],
                 )
             )
 
