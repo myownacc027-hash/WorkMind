@@ -10,6 +10,7 @@ from typing import Callable, Iterable, Iterator, TypeVar
 
 import structlog
 from sqlalchemy import delete, select
+from qdrant_client import models
 from sqlalchemy.orm import Session
 
 from packages.common.config import Settings
@@ -68,6 +69,34 @@ def _embed_with_recovery(texts, *, settings):
             health = embedding_service_status(timeout_seconds=10)
             if health.get("status") == "ready" and health.get("model") != settings.embedding_model:
                 raise AttachmentIntegrityError("Embedding model changed during retry")
+
+
+def _assert_no_deferred_points(session, settings, source_ids) -> None:
+    if not source_ids:
+        return
+    client = get_qdrant_client(timeout=630)
+    try:
+        if not retry_qdrant_read(
+            lambda: client.collection_exists(settings.qdrant_collection),
+            action="deferred_collection_exists",
+        ):
+            if session.scalar(select(DocumentChunk.id)
+                              .where(DocumentChunk.embedding_status == "indexed").limit(1)) is not None:
+                raise AttachmentIntegrityError("Existing collection is missing during deferral")
+            return
+        query = models.Filter(must=[
+            models.FieldCondition(key="source_id",
+                                  match=models.MatchAny(any=sorted(map(str, source_ids))))
+        ])
+        count = retry_qdrant_read(
+            lambda: client.count(collection_name=settings.qdrant_collection,
+                                 count_filter=query, exact=True, timeout=600).count,
+            action="verify_deferred_sources",
+        )
+        if count != 0:
+            raise AttachmentIntegrityError("Deferred source already has Qdrant points")
+    finally:
+        client.close()
 
 
 def _validate_vectors(rows, point_ids, vectors) -> None:
@@ -233,6 +262,7 @@ def _process_claimed_batch(
     failed_jobs = 0
     terminal_without_chunks = 0
     deferred_jobs = 0
+    deferred_source_ids = []
 
     for job in jobs:
         attachment = session.get(Attachment, job.source_id)
@@ -293,6 +323,7 @@ def _process_claimed_batch(
                     raise AttachmentIntegrityError(f"Corrupt document CAS hash mismatch: {attachment.id}")
                 if result.status == "deferred":
                     deferred_jobs += 1
+                    deferred_source_ids.append(attachment.id)
                 logger.warning(
                     "attachment_document_deferred" if result.status == "deferred" else "attachment_document_error",
                     job_id=str(job.id),
@@ -373,6 +404,8 @@ def _process_claimed_batch(
 
         successful_jobs.append((job, attachment))
 
+    if recovery_orphans is None:
+        _assert_no_deferred_points(session, settings, deferred_source_ids)
     session.flush()
     # Compute new payloads before first index mutation.
     point_ids = [
