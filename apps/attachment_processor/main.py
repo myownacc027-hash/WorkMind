@@ -65,6 +65,7 @@ def run(
         "failed": 0,
         "indexed": 0,
         "terminal": 0,
+        "deferred": 0,
         "chunks": 0,
         "batches": 0,
     }
@@ -83,9 +84,10 @@ def run(
             "failed",
             "indexed",
             "terminal",
+            "deferred",
             "chunks",
         ):
-            totals[key] += int(result[key])
+            totals[key] += int(result.get(key, 0) if key == "deferred" else result[key])
 
         elapsed = max(
             time.monotonic() - started_mono,
