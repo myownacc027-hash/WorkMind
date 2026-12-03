@@ -95,14 +95,38 @@ def _child_main() -> int:
     return 0
 
 
+def _parser_command() -> list[str]:
+    parent = str(os.getpid())
+    module = "apps.attachment_processor.parser_host"
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # Windows venv python.exe may be a redirector that starts a
+        # second process. Own the real interpreter directly so terminate()
+        # cannot kill only the redirector and leave parsing alive.
+        base = getattr(sys, "_base_executable", None)
+        if not base or not Path(base).is_file():
+            raise ParserHostError("Cannot locate base interpreter for Windows parser host")
+        bootstrap = (
+            "import json,sys,runpy;"
+            "cfg=json.loads(sys.argv[1]);"
+            "sys.path[:]=cfg['path'];"
+            "sys.prefix=cfg['prefix'];sys.exec_prefix=cfg['exec_prefix'];"
+            "sys.argv=[cfg['module'],sys.argv[2]];"
+            "runpy.run_module(cfg['module'],run_name='__main__')"
+        )
+        config = json.dumps({
+            "path": sys.path, "prefix": sys.prefix,
+            "exec_prefix": sys.exec_prefix, "module": module,
+        }, ensure_ascii=True)
+        return [base, "-S", "-u", "-c", bootstrap, config, parent]
+    return [sys.executable, "-u", "-m", module, parent]
+
+
 class ParserHost:
     def __init__(self, timeout_seconds: float = DEFAULT_PARSER_TIMEOUT_SECONDS, *, _command=None):
         if timeout_seconds <= 0:
             raise ValueError("Parser timeout must be positive")
         self.timeout_seconds = timeout_seconds
-        self._command = _command or [
-            sys.executable, "-u", "-m", "apps.attachment_processor.parser_host", str(os.getpid()),
-        ]
+        self._command = _command or _parser_command()
         self._process = None
         self._stderr_thread = None
 
