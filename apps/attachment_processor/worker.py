@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import time
 import uuid
 from datetime import UTC, datetime
 from itertools import islice
@@ -28,7 +29,8 @@ from packages.processing.chunking import (
     build_attachment_document,
     chunk_text,
 )
-from packages.processing.embeddings import embed_texts
+from packages.processing.embeddings import EmbeddingServiceUnavailable, embed_texts, embedding_service_status
+from packages.search.read_retry import retry_qdrant_read
 from apps.attachment_processor.qdrant_writes import (
     WRITE_TIMEOUT_SECONDS,
     delete_exact,
@@ -48,6 +50,24 @@ class AttachmentIntegrityError(RuntimeError):
 
 
 _TERMINAL_RESULTS = {"unsupported", "protected", "too_large", "empty_no_text", "corrupt", "deferred"}
+
+
+def _embed_with_recovery(texts, *, settings):
+    # The current transaction has not mutated Qdrant. Retry only
+    # a confirmed unavailable embedding service, not malformed vectors.
+    delays = (15, 45, 120)
+    for attempt in range(len(delays) + 1):
+        try:
+            return embed_texts(texts)
+        except EmbeddingServiceUnavailable:
+            if attempt == len(delays):
+                raise
+            delay = delays[attempt]
+            logger.warning("attachment_embedding_wait", attempt=attempt + 1, delay_seconds=delay)
+            time.sleep(delay)
+            health = embedding_service_status(timeout_seconds=10)
+            if health.get("status") == "ready" and health.get("model") != settings.embedding_model:
+                raise AttachmentIntegrityError("Embedding model changed during retry")
 
 
 def _validate_vectors(rows, point_ids, vectors) -> None:
@@ -386,11 +406,13 @@ def _process_claimed_batch(
     # Complete inference before the first external index mutation.
     vectors: list[list[float]] = []
     for text_batch in _batched([row.text for row in rows], 256):
-        vectors.extend(embed_texts(text_batch))
+        vectors.extend(_embed_with_recovery(text_batch, settings=settings))
     _validate_vectors(rows, point_ids, vectors)
     if rows or old_point_ids:
         qdrant = get_qdrant_client(timeout=WRITE_TIMEOUT_SECONDS)
-        if not qdrant.collection_exists(settings.qdrant_collection):
+        if not retry_qdrant_read(
+            lambda: qdrant.collection_exists(settings.qdrant_collection), action="collection_exists",
+        ):
             if old_point_ids or session.scalar(
                 select(DocumentChunk.id)
                 .where(DocumentChunk.embedding_status == "indexed")
