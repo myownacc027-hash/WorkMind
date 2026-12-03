@@ -28,6 +28,7 @@ from packages.database.models import Attachment, DocumentChunk, EmailMessage, Pr
 from packages.database.session import SessionLocal
 from packages.processing.attachments import extract_attachment
 from apps.attachment_processor.extraction_policy import extract_for_index
+from apps.attachment_processor.parser_host import DEFAULT_PARSER_TIMEOUT_SECONDS, ParserHost
 from packages.search.qdrant import get_qdrant_client
 from packages.storage import resolve_attachment_path, sha256_file
 
@@ -122,7 +123,7 @@ def _retrieve_existing(client, collection, expected) -> dict[str, dict]:
     return found
 
 
-def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra, apply):
+def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra, apply, extractor=None):
     query = select(ProcessingJob).where(
         ProcessingJob.job_type == "index_attachment",
         ProcessingJob.source_type == "attachment",
@@ -175,7 +176,7 @@ def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra,
         require(path.stat().st_size == stored.size_bytes, "CAS file size changed")
         require(sha256_file(path) == stored.sha256, "CAS SHA-256 mismatch")
         result = extract_for_index(
-            extract_attachment, path, max_bytes=settings.attachment_max_bytes,
+            extractor or extract_attachment, path, max_bytes=settings.attachment_max_bytes,
             max_chars=settings.attachment_max_extracted_chars,
             supported_extensions=settings.attachment_supported_extensions,
             filename_hint=attachment.filename,
@@ -216,7 +217,16 @@ def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra,
     return plan, expected, orphans, source_ids
 
 
-def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool):
+def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool,
+                 parser_timeout_seconds: int = DEFAULT_PARSER_TIMEOUT_SECONDS):
+    if parser_timeout_seconds:
+        with ParserHost(parser_timeout_seconds) as parser:
+            return _run_recovery(job_ids, expected_db=expected_db, expected_extra=expected_extra,
+                                 apply=apply, extractor=parser.extract)
+    return _run_recovery(job_ids, expected_db=expected_db, expected_extra=expected_extra, apply=apply)
+
+
+def _run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool, extractor=None):
     settings = get_settings()
     configure_logging(settings.log_level)
     marker = settings.run_dir / "attachment-recovery-in-progress.json"
@@ -228,6 +238,7 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
             plan, expected, orphans, source_ids = _prepare(
                 session, client, settings, job_ids,
                 expected_db=expected_db, expected_extra=expected_extra, apply=apply,
+                extractor=extractor,
             )
             # Do not print corporate payloads or text.
             print(json.dumps({key: value for key, value in plan.items() if key != "orphan_point_ids"}, indent=2), flush=True)
@@ -272,6 +283,7 @@ def run_recovery(job_ids, *, expected_db: int, expected_extra: int, apply: bool)
                 session, job_ids=list(job_ids), settings=settings,
                 recovery_orphans=orphans, recovery_prepared=check_reconstructed,
                 recovery_written=check_before_commit,
+                extractor=extractor,
             )
             require(result["completed"] == len(job_ids) and result["failed"] == 0,
                     "Unexpected recovery result")
@@ -324,13 +336,16 @@ def main():
     parser.add_argument("--expected-db", type=int, required=True)
     parser.add_argument("--expected-extra", type=int, required=True)
     parser.add_argument("--apply", action="store_true", help="Apply after exclusive maintenance checks")
+    parser.add_argument("--parser-timeout-seconds", type=int, default=DEFAULT_PARSER_TIMEOUT_SECONDS)
     args = parser.parse_args()
     require(0 < len(args.job_id) <= 50 and len(set(args.job_id)) == len(args.job_id),
             "Expected 1-50 distinct explicitly listed job IDs")
     require(args.expected_db >= 0 and 0 <= args.expected_extra <= MAX_RECOVERY_CHUNKS,
             "Invalid expected counts")
+    require(0 <= args.parser_timeout_seconds <= 3600, "Invalid parser timeout")
     run_recovery(args.job_id, expected_db=args.expected_db,
-                 expected_extra=args.expected_extra, apply=args.apply)
+                 expected_extra=args.expected_extra, apply=args.apply,
+                 parser_timeout_seconds=args.parser_timeout_seconds)
 
 
 if __name__ == "__main__":
