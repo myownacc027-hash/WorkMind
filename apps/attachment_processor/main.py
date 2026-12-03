@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from apps.attachment_processor.common import write_json_status, write_pass_report
 from apps.attachment_processor.worker import run_attachment_batch
+from apps.attachment_processor.parser_host import DEFAULT_PARSER_TIMEOUT_SECONDS, ParserHost
 from packages.common.config import get_settings
 from packages.common.logging import configure_logging
 from packages.database.models import ProcessingJob
@@ -53,10 +54,24 @@ def run(
     pass_report_file: Path | None = typer.Option(
         None, "--pass-report-file", help="Exclusive final report for the coordinator."
     ),
+    parser_timeout_seconds: int = typer.Option(
+        DEFAULT_PARSER_TIMEOUT_SECONDS, min=0, max=3600,
+        help="Per-document read-only parser deadline; 0 disables process isolation.",
+    ),
 ) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
+    if parser_timeout_seconds:
+        with ParserHost(parser_timeout_seconds) as parser:
+            _run_loop(settings, batch_size=batch_size, until_empty=until_empty,
+                      max_batches=max_batches, pass_report_file=pass_report_file,
+                      extractor=parser.extract)
+    else:
+        _run_loop(settings, batch_size=batch_size, until_empty=until_empty,
+                  max_batches=max_batches, pass_report_file=pass_report_file)
 
+
+def _run_loop(settings, *, batch_size, until_empty, max_batches, pass_report_file, extractor=None):
     started = datetime.now(UTC)
     started_mono = time.monotonic()
     totals = {
@@ -76,6 +91,7 @@ def run(
             SessionLocal,
             settings=settings,
             batch_size=batch_size,
+            extractor=extractor,
         )
         totals["batches"] += 1
         for key in (
