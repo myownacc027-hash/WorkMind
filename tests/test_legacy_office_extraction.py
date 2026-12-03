@@ -178,3 +178,43 @@ def test_configuration_and_backfill_filter_selectors(
 
     assert _filter_values(".XLS, .vsdx,.xls") == {".xls", ".vsdx"}
     assert _filter_values("") == set()
+
+
+def test_xls_truncated_shared_strings_is_local_document_failure(tmp_path, monkeypatch):
+    import xlrd
+    from xlrd.book import unpack_SST_table
+
+    # Real xlrd SST parser, not a generic mocked AssertionError:
+    # one compressed one-character string, but two declared strings.
+    malformed = b"\x00" * 8 + b"\x01\x00\x00A"
+    with pytest.raises(AssertionError):
+        unpack_SST_table([malformed], 2)
+
+    def rejected_workbook(**kwargs):
+        unpack_SST_table([malformed], 2)
+
+    monkeypatch.setattr(xlrd, "open_workbook", rejected_workbook)
+    path = tmp_path / "sample.xls"
+    path.write_bytes(b"fixture")
+    result = _extract(path)
+    assert result.status == "corrupt"
+    assert result.text == ""
+    assert result.metadata["parser_error"] == "xlrd.book.unpack_SST_table:AssertionError"
+    assert "shared-string table" in result.error
+    assert path.read_bytes() == b"fixture"
+
+
+@pytest.mark.parametrize("failure", [AssertionError("unrelated"), OSError("read failure"), MemoryError()])
+def test_xls_other_open_failures_remain_fatal(tmp_path, monkeypatch, failure):
+    import xlrd
+    from packages.processing.attachments import AttachmentExtractionError
+
+    def failing_workbook(**kwargs):
+        raise failure
+
+    monkeypatch.setattr(xlrd, "open_workbook", failing_workbook)
+    path = tmp_path / "sample.xls"
+    path.write_bytes(b"fixture")
+    with pytest.raises(AttachmentExtractionError) as raised:
+        _extract(path)
+    assert raised.value.__cause__ is failure
