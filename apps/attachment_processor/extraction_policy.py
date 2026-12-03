@@ -108,7 +108,7 @@ def parser_failure_result(exc: AttachmentExtractionError, *, filename_hint: str)
             "retry_required": not known,
             "failure_stage": "read_only_extraction",
         },
-        error=_repair_unicode(f"{type(cause).__name__}: {exc}")[:4000],
+        error=_repair_unicode(str(exc) if known else f"{type(cause).__name__}: {exc}")[:4000],
     )
 
 
