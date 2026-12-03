@@ -297,3 +297,33 @@ def test_parser_does_not_mask_storage_failure(tmp_path, monkeypatch, extension, 
             path, max_bytes=1000, max_chars=1000, supported_extensions={extension},
         )
     assert isinstance(raised.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize("valid_hash", [True, False])
+def test_parser_rejection_requires_intact_cas_when_present(tmp_path, monkeypatch, valid_hash):
+    import hashlib
+
+    jobs, items, session, qdrant, settings = batch_fixture(tmp_path, monkeypatch)
+    attachment = items[jobs[0].source_id]
+    attachment.stored_object = SimpleNamespace(
+        size_bytes=len(b"fixture"),
+        sha256=hashlib.sha256(b"fixture" if valid_hash else b"altered").hexdigest(),
+    )
+    monkeypatch.setattr(worker, "extract_attachment", Mock(side_effect=[
+        ExtractionResult(status="corrupt", text="", method="xlrd",
+                         metadata={"parser_error": "xlrd.book.unpack_SST_table:AssertionError"},
+                         error="Rejected SST"),
+        ExtractionResult(status="unsupported", text="", method=None, metadata={}),
+    ]))
+    if valid_hash:
+        result = worker._process_claimed_batch(session, job_ids=[j.id for j in jobs], settings=settings)
+        assert result["completed"] == 2 and result["terminal"] == 2
+        assert attachment.processing_status == "corrupt"
+        assert jobs[0].last_error == "Rejected SST"
+        session.commit.assert_called_once()
+    else:
+        with pytest.raises(worker.AttachmentIntegrityError, match="CAS hash mismatch"):
+            worker._process_claimed_batch(session, job_ids=[j.id for j in jobs], settings=settings)
+        session.commit.assert_not_called()
+    qdrant.assert_not_called()
+    assert (tmp_path / "sample.pdf").read_bytes() == b"fixture"
