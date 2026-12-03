@@ -25,6 +25,7 @@ from packages.processing.attachments import ExtractionResult, extract_attachment
 
 logger = structlog.get_logger(__name__)
 DEFAULT_PARSER_TIMEOUT_SECONDS = 600
+STARTUP_TIMEOUT_SECONDS = 60
 
 
 class ParserHostError(RuntimeError):
@@ -70,6 +71,8 @@ def _child_main() -> int:
     protocol = sys.stdout.buffer
     # Third-party parser diagnostics must never enter the response stream.
     sys.stdout = sys.stderr
+    protocol.write(_encode({"ready": True, "pid": os.getpid()}))
+    protocol.flush()
     for line in sys.stdin.buffer:
         request = None
         try:
@@ -165,6 +168,33 @@ class ParserHost:
 
         self._stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
         self._stderr_thread.start()
+        ready_queue = queue.Queue(maxsize=1)
+
+        def read_ready():
+            try:
+                assert process.stdout is not None
+                ready_queue.put(process.stdout.readline())
+            except Exception as exc:
+                ready_queue.put(exc)
+
+        ready_thread = threading.Thread(target=read_ready, daemon=True)
+        ready_thread.start()
+        try:
+            reply = ready_queue.get(timeout=STARTUP_TIMEOUT_SECONDS)
+            if isinstance(reply, Exception) or not reply:
+                raise ParserHostError("Parser startup failed")
+            ready = json.loads(reply)
+            if ready != {"ready": True, "pid": process.pid}:
+                raise ParserHostError("Parser readiness/ownership handshake failed")
+            ready_thread.join(timeout=5)
+            if ready_thread.is_alive():
+                raise ParserHostError("Parser readiness I/O did not finish")
+        except queue.Empty as exc:
+            self._stop(ready_thread)
+            raise ParserHostError("Parser startup timed out; no document was deferred") from exc
+        except BaseException:
+            self._stop(ready_thread)
+            raise
         return process
 
     def _stop(self, thread=None):
