@@ -69,8 +69,10 @@ def check(
         )
 
     client = get_qdrant_client(timeout=150)
+    read_retries = []
     collection_exists = retry_qdrant_read(
         lambda: client.collection_exists(settings.qdrant_collection), action="check_collection",
+        on_retry=read_retries.append,
     )
     if not collection_exists:
         _json({
@@ -78,11 +80,13 @@ def check(
             "database_indexed_chunks": indexed_rows,
             "collection_exists": False,
             "missing_sample_points": len(sample),
+            "read_retries": read_retries,
         })
         raise typer.Exit(2)
 
     info = retry_qdrant_read(
         lambda: client.get_collection(settings.qdrant_collection), action="check_collection_info",
+        on_retry=read_retries.append,
     )
     point_ids = [str(row.qdrant_point_id) for row in sample]
     retrieved = retry_qdrant_read(
@@ -90,7 +94,7 @@ def check(
             collection_name=settings.qdrant_collection, ids=point_ids,
             with_payload=True, with_vectors=False, timeout=120,
         ),
-        action="check_sample",
+        action="check_sample", on_retry=read_retries.append,
     )
     by_id = {str(point.id): point for point in retrieved}
     missing: list[str] = []
@@ -118,7 +122,7 @@ def check(
         # an independent exact count; never ignore a real mismatch.
         points_count = retry_qdrant_read(
             lambda: client.count(collection_name=settings.qdrant_collection, exact=True, timeout=120).count,
-            action="confirm_count_delta",
+            action="confirm_count_delta", on_retry=read_retries.append,
         )
     count_delta = (
         int(points_count) - indexed_rows
@@ -137,6 +141,7 @@ def check(
         "payload_mismatches": len(payload_mismatch),
         "missing_point_ids": missing[:20],
         "payload_mismatch_examples": payload_mismatch[:20],
+        "read_retries": read_retries,
     })
     if not ok:
         raise typer.Exit(1)
