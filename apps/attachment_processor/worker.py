@@ -282,6 +282,13 @@ def _process_claimed_batch(
                     f"Cannot safely finalize attachment {attachment.id}: {result.status}"
                 )
             if result.status == "corrupt":
+                # A parser rejection must not hide a changed CAS original,
+                # including same-size corruption. Recovery already hashes
+                # every original before extraction.
+                if recovery_orphans is None and attachment.stored_object is not None and (
+                    sha256_file(path) != attachment.stored_object.sha256
+                ):
+                    raise AttachmentIntegrityError(f"Corrupt document CAS hash mismatch: {attachment.id}")
                 logger.warning(
                     "attachment_document_error",
                     job_id=str(job.id),
