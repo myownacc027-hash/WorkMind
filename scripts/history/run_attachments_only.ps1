@@ -12,6 +12,8 @@ param(
     [int] $BatchSize = 5,
     [ValidateRange(1,100)]
     [int] $BatchesPerPass = 20,
+    [ValidateRange(60,3600)]
+    [int] $ParserTimeoutSeconds = 600,
     [ValidateRange(10,10000)]
     [int] $MinFreeDataGB = 100,
     [ValidateRange(5,10000)]
@@ -54,10 +56,29 @@ function Log([string] $Message) {
     }
 }
 
+function Test-SharingFailure([System.Exception] $Exception) {
+    $current = $Exception
+    while ($null -ne $current) {
+        if (($current -is [System.IO.IOException] -or
+             $current -is [System.UnauthorizedAccessException]) -and
+             (($current.HResult -band 0xffff) -in @(5,32,33))) { return $true }
+        $current = $current.InnerException
+    }
+    return $false
+}
+
 function Read-Json([string] $Path) {
-    # Readers of atomic snapshots must permit replacement on Windows.
     $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
-    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', $share)
+    $stream = $null
+    foreach ($delay in @(0,200,500,1000,2000,5000)) {
+        if ($delay) { Start-Sleep -Milliseconds $delay }
+        try {
+            $stream = [System.IO.File]::Open($Path, 'Open', 'Read', $share)
+            break
+        } catch {
+            if (-not (Test-SharingFailure $_.Exception) -or $delay -eq 5000) { throw }
+        }
+    }
     try {
         $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
         try { $reader.ReadToEnd() | ConvertFrom-Json }
@@ -66,29 +87,68 @@ function Read-Json([string] $Path) {
 }
 
 function Save-State {
+    param([switch] $Required)
     $state.updated_utc = [DateTimeOffset]::UtcNow.ToString('o')
-    $tempPath = "$statePath.$PID.tmp"
+    $tempPath = "$statePath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
     $json = $state | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
-    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    $created = $false
+    try {
         try {
-            if ([System.IO.File]::Exists($statePath)) {
-                [System.IO.File]::Replace($tempPath, $statePath, ($statePath + '.previous'))
-            } else {
-                [System.IO.File]::Move($tempPath, $statePath)
-            }
-            return
+            [System.IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
+            $created = $true
         } catch {
-            if ($attempt -eq 2) { throw }
-            Start-Sleep -Milliseconds 200
+            if ($Required -or -not (Test-SharingFailure $_.Exception)) { throw }
+            Log ('Предупреждение: временно недоступен служебный статус: ' + $_.Exception.Message)
+            return
+        }
+        foreach ($delay in @(0,200,500,1000,2000,5000)) {
+            if ($delay) { Start-Sleep -Milliseconds $delay }
+            try {
+                if ([System.IO.File]::Exists($statePath)) {
+                    [System.IO.File]::Replace($tempPath, $statePath, $null)
+                } else {
+                    [System.IO.File]::Move($tempPath, $statePath)
+                }
+                return
+            } catch {
+                if (-not (Test-SharingFailure $_.Exception)) { throw }
+                if ($delay -eq 5000) {
+                    if ($Required) { throw }
+                    Log ('Предупреждение: мониторинг использует предыдущий снимок состояния: ' + $_.Exception.Message)
+                    return
+                }
+            }
+        }
+    } finally {
+        if ($created -and [System.IO.File]::Exists($tempPath)) {
+            try { [System.IO.File]::Delete($tempPath) }
+            catch {
+                if (-not (Test-SharingFailure $_.Exception)) { throw }
+                Log ('Предупреждение: не удален собственный временный статус: ' + $tempPath)
+            }
         }
     }
 }
 
 function Query-Json([string] $Sql) {
-    $result = & docker exec -e 'PGOPTIONS=-c statement_timeout=15000 -c lock_timeout=3000 -c default_transaction_read_only=on' workmind-postgres psql -X -q -t -A -v ON_ERROR_STOP=1 -U workmind -d workmind -c $Sql | Out-String
-    if ($LASTEXITCODE -ne 0) { throw 'Ошибка диагностического запроса PostgreSQL.' }
-    $result | ConvertFrom-Json
+    # All callers issue read-only diagnostics. Retry the read, never a write.
+    $failure = ''
+    foreach ($delay in @(0,2,5,10,30)) {
+        if ($delay) {
+            Log ('Повтор диагностического чтения PostgreSQL через ' + $delay + ' с.')
+            Start-Sleep -Seconds $delay
+        }
+        try {
+            $result = & docker exec -e 'PGOPTIONS=-c statement_timeout=15000 -c lock_timeout=3000 -c default_transaction_read_only=on' workmind-postgres psql -X -q -t -A -v ON_ERROR_STOP=1 -U workmind -d workmind -c $Sql | Out-String
+            if ($LASTEXITCODE -ne 0) { throw ('psql exit ' + $LASTEXITCODE) }
+            $value = $result | ConvertFrom-Json
+            if ($null -eq $value) { throw 'Пустой диагностический результат.' }
+            return $value
+        } catch {
+            $failure = $_.Exception.Message
+        }
+    }
+    throw ('Ошибка диагностического запроса PostgreSQL: ' + $failure)
 }
 
 function Read-Queue {
@@ -123,7 +183,7 @@ function Assert-Idle {
         throw 'Обнаружена незавершенная процедура восстановления вложений. Требуется проверка.'
     }
     $writers = @(Get-CimInstance Win32_Process | Where-Object {
-        $_.ProcessId -ne $PID -and $_.CommandLine -match 'workmind-(history-import|attachments-worker|attachments-backfill|worker|outlook|sync-now|documents-import|documents-reprocess|knowledge-import|knowledge-extract-now)\.exe|apps\.(history_importer\.(main|inventory)|attachment_processor\.(main|backfill|recover_claimed|benchmark_[a-z_]+)|processing_worker\.main|outlook_collector\.main|sync_runner\.main|document_ingestion\.(main|reprocess)|knowledge_extraction_cli\.worker)|_backup_engine\.py|run_mail_first\.ps1'
+        $_.ProcessId -ne $PID -and $_.CommandLine -match 'workmind-(history-import|attachments-worker|attachments-backfill|worker|outlook|sync-now|documents-import|documents-reprocess|knowledge-import|knowledge-extract-now)\.exe|apps\.(history_importer\.(main|inventory)|attachment_processor\.(main|backfill|recover_claimed|parser_host|benchmark_[a-z_]+)|processing_worker\.main|outlook_collector\.main|sync_runner\.main|document_ingestion\.(main|reprocess)|knowledge_extraction_cli\.worker)|_backup_engine\.py|run_mail_first\.ps1'
     })
     if ($writers.Count -gt 0) {
         $writers | Select-Object ProcessId, Name | Out-Host
@@ -152,13 +212,47 @@ function Read-Embedding {
     Invoke-RestMethod -Uri ($cfg.embed_url.TrimEnd('/') + '/health') -TimeoutSec 10
 }
 
-function Assert-Embedding {
-    $health = Read-Embedding
-    if (-not $cfg.embed_enabled -or $health.status -ne 'ready' -or
-        $health.model -ne $cfg.model -or $health.dimension -le 0 -or
-        $null -eq $health.result_cache -or $health.result_cache.max_bytes -le 0) {
-        throw 'Сервис эмбеддингов не готов или кеш не включен.'
+function Test-TransientHttp([System.Exception] $Exception) {
+    $current = $Exception
+    while ($null -ne $current) {
+        if ($current -is [System.Net.WebException]) {
+            if ($null -ne $current.Response) {
+                return ([int]$current.Response.StatusCode -in @(408,429,502,503,504))
+            }
+            return ([string]$current.Status -in @('ConnectFailure','Timeout','ConnectionClosed',
+                'ReceiveFailure','SendFailure','KeepAliveFailure','NameResolutionFailure'))
+        }
+        if ($current -is [System.TimeoutException]) { return $true }
+        $current = $current.InnerException
     }
+    return $false
+}
+
+function Assert-Embedding {
+    if (-not $cfg.embed_enabled) { throw 'Сервис эмбеддингов выключен.' }
+    foreach ($delay in @(0,5,15,30,60,120)) {
+        if ($delay) {
+            Log ('Ожидание готовности сервиса эмбеддингов: ' + $delay + ' с.')
+            Start-Sleep -Seconds $delay
+        }
+        try { $health = Read-Embedding }
+        catch {
+            if (-not (Test-TransientHttp $_.Exception) -or $delay -eq 120) { throw }
+            continue
+        }
+        if ($health.status -eq 'ready') {
+            if ($health.model -ne $cfg.model -or $health.dimension -le 0) {
+                throw 'Сервис эмбеддингов вернул другую модель или размерность.'
+            }
+            if ($null -ne $health.result_cache) {
+                if ($health.result_cache.max_bytes -le 0) { throw 'Кеш модели выключен.' }
+                return
+            }
+        } elseif ($health.status -notin @('starting','loading')) {
+            throw ('Неожиданное состояние сервиса эмбеддингов: ' + $health.status)
+        }
+    }
+    throw 'Сервис эмбеддингов не готов после ограниченного ожидания.'
 }
 
 # Own the original process handle throughout execution. Do not refresh
@@ -257,6 +351,7 @@ function Check-Index {
     $result = $output | ConvertFrom-Json
     if (-not $result.ok -or $result.count_delta -ne 0) { throw 'Нарушена согласованность индекса.' }
     Log ('Индекс: ' + $result.database_indexed_chunks + ' векторов, расхождение 0.')
+    if (@($result.read_retries).Count -gt 0) { Log ('Восстановленные чтения Qdrant: ' + @($result.read_retries).Count) }
 }
 
 function Format-Duration([double] $Seconds) {
@@ -294,6 +389,7 @@ function Watch-Session {
             try {
                 $attachmentStates = Read-AttachmentStates
                 Write-Host ('Поврежденные вложения без индекса: {0:N0}' -f [long]$attachmentStates.corrupt)
+                Write-Host ('Отложено для повторной обработки:   {0:N0}' -f [long]$attachmentStates.deferred)
             } catch {
                 Write-Host 'Сводка состояний вложений временно недоступна.'
             }
@@ -430,9 +526,9 @@ try {
         version=1; status='RUNNING'; runner_pid=$PID; worker_pid=$null;
         started_utc=[DateTimeOffset]::UtcNow.ToString('o'); updated_utc=$null;
         baseline_total=[long]$queue.total; baseline_completed=[long]$queue.completed;
-        pass=0; pass_started_utc=$null; logs=$sessionDir; message=''; monitoring_warnings=0;
+        pass=0; pass_started_utc=$null; logs=$sessionDir; message=''; monitoring_warnings=0; deferred=0;
     }
-    Save-State
+    Save-State -Required
     Log ('Начата обработка вложений. Ожидают: ' + $queue.pending)
     $lastCheck = [long]$queue.completed
     while ($queue.pending -gt 0) {
@@ -450,7 +546,7 @@ try {
         $label = 'pass-' + $state.pass
         Log ('Проход ' + $state.pass + ', осталось ' + $queue.pending)
         $passReport = Join-Path $sessionDir ($label + '.result.json')
-        $argsLine = '-u -m apps.attachment_processor.main --batch-size ' + $BatchSize + ' --until-empty --max-batches ' + $BatchesPerPass + ' --pass-report-file "' + $passReport + '"'
+        $argsLine = '-u -m apps.attachment_processor.main --batch-size ' + $BatchSize + ' --until-empty --max-batches ' + $BatchesPerPass + ' --parser-timeout-seconds ' + $ParserTimeoutSeconds + ' --pass-report-file "' + $passReport + '"'
         $childResult = @(Invoke-Child -Arguments $argsLine -StdoutPath (Join-Path $sessionDir ($label + '.stdout.log')) -StderrPath (Join-Path $sessionDir ($label + '.stderr.log')) -TrackPass)
         $state.worker_pid = $null
         if ($childResult.Count -ne 1 -or $childResult[0] -isnot [int]) {
@@ -488,7 +584,10 @@ try {
             Check-Index
             $lastCheck = [long]$queue.completed
         }
-        Log ('Завершено за проход: ' + $advanced + ', чанков: ' + $worker.totals.chunks + ', осталось: ' + $queue.pending)
+        if ($null -ne $worker.totals.deferred) {
+            $state.deferred = [long]$state.deferred + [long]$worker.totals.deferred
+        }
+        Log ('Завершено за проход: ' + $advanced + ', чанков: ' + $worker.totals.chunks + ', отложено: ' + [long]$worker.totals.deferred + ', осталось: ' + $queue.pending)
         Save-State
         if (($queue.completed - $lastCheck) -ge $IndexCheckEvery) {
             Check-Index
@@ -501,7 +600,7 @@ try {
     Assert-Queue $queue
     if ($queue.pending -eq 0) {
         $state.status = 'QUEUE_DRAINED'
-        $state.message = 'Очередь заданий пуста. Необходимо разобрать статусы вложений, проверить поиск и выполнить итоговое резервное копирование.'
+        $state.message = 'Основная очередь заданий пуста. Необходимо разобрать отложенные и поврежденные вложения, проверить поиск и выполнить итоговое резервное копирование.'
         Log ('Статусы вложений: ' + ((Read-AttachmentStates) | ConvertTo-Json -Compress))
     } else {
         $state.status = 'PAUSED'
