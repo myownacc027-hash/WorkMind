@@ -15,6 +15,7 @@ from packages.common.config import get_settings
 from packages.common.logging import configure_logging
 from packages.database.models import ProcessingJob
 from packages.database.session import SessionLocal
+from packages.database.read_retry import retry_database_read
 
 app = typer.Typer(
     add_completion=False,
@@ -23,6 +24,10 @@ app = typer.Typer(
 
 
 def _remaining() -> int:
+    return retry_database_read(_remaining_once, action="attachment_remaining")
+
+
+def _remaining_once() -> int:
     with SessionLocal() as session:
         return int(
             session.scalar(
