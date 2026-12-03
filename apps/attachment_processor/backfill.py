@@ -150,6 +150,8 @@ def backfill(
             "already_queued": 0,
             "queued": 0,
             "errors_reset": 0,
+            "deferred_skipped": 0,
+            "deferred_retry_candidates": 0,
         }
 
         for attachment in attachments:
@@ -175,6 +177,13 @@ def backfill(
                 continue
 
             report["supported"] += 1
+            if attachment.processing_status == "deferred":
+                if "deferred" not in status_filter:
+                    report["deferred_skipped"] += 1
+                    continue
+                if attachment.id in indexed_attachment_ids:
+                    raise RuntimeError("Deferred attachment unexpectedly has existing chunks")
+                report["deferred_retry_candidates"] += 1
             attachment_path = resolve_attachment_path(
                 attachment
             )
