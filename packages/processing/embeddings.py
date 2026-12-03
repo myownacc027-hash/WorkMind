@@ -190,6 +190,12 @@ def _embed_via_service(
                     raise EmbeddingServiceError(
                         "Embedding service response has no vectors list."
                     )
+                reported_model = value.get("model")
+                expected_model = getattr(settings, "embedding_model", None)
+                if reported_model is not None and expected_model is not None and reported_model != expected_model:
+                    raise EmbeddingServiceError("Embedding service returned a different model.")
+                if "count" in value and value["count"] != len(texts):
+                    raise EmbeddingServiceError("Embedding service returned a different count.")
                 return vectors
         except urllib.error.HTTPError as exc:
             last_error = exc
