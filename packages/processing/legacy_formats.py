@@ -83,6 +83,27 @@ def extract_xls(path: Path, max_chars: int) -> ExtractionResult:
     nonempty = 0
     try:
         book = xlrd.open_workbook(filename=str(path), on_demand=True)
+    except AssertionError as exc:
+        # xlrd 2.x can raise a bare AssertionError when BIFF's shared-string
+        # table ends before the declared number of unique strings. Only
+        # recognize this exact parser boundary; other assertions are fatal.
+        from xlrd.book import unpack_SST_table
+
+        frame = exc.__traceback__
+        while frame is not None and frame.tb_next is not None:
+            frame = frame.tb_next
+        if frame is None or frame.tb_frame.f_code is not unpack_SST_table.__code__:
+            raise
+        return ExtractionResult(
+            status="corrupt",
+            text="",
+            method="xlrd",
+            metadata={
+                "extension": ".xls",
+                "parser_error": "xlrd.book.unpack_SST_table:AssertionError",
+            },
+            error="XLS shared-string table rejected by xlrd (AssertionError in unpack_SST_table).",
+        )
     except xlrd.XLRDError as exc:
         message = str(exc)
         if any(word in message.casefold() for word in ("encrypt", "password", "protect")):
