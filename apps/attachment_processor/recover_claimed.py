@@ -27,6 +27,7 @@ from packages.common.logging import configure_logging
 from packages.database.models import Attachment, DocumentChunk, EmailMessage, ProcessingJob
 from packages.database.session import SessionLocal
 from packages.processing.attachments import extract_attachment
+from apps.attachment_processor.extraction_policy import extract_for_index
 from packages.search.qdrant import get_qdrant_client
 from packages.storage import resolve_attachment_path, sha256_file
 
@@ -173,13 +174,13 @@ def _prepare(session, client, settings, job_ids, *, expected_db, expected_extra,
                 "Verified CAS original required")
         require(path.stat().st_size == stored.size_bytes, "CAS file size changed")
         require(sha256_file(path) == stored.sha256, "CAS SHA-256 mismatch")
-        result = extract_attachment(
-            path, max_bytes=settings.attachment_max_bytes,
+        result = extract_for_index(
+            extract_attachment, path, max_bytes=settings.attachment_max_bytes,
             max_chars=settings.attachment_max_extracted_chars,
             supported_extensions=settings.attachment_supported_extensions,
             filename_hint=attachment.filename,
         )
-        require(result.status in ("extracted", "unsupported", "empty_no_text", "too_large", "protected", "corrupt"),
+        require(result.status in ("extracted", "unsupported", "empty_no_text", "too_large", "protected", "corrupt", "deferred"),
                 f"Unsafe extraction status: {result.status}")
         chunks = attachment_chunks(attachment, message, result.text, settings) if result.status == "extracted" else []
         for chunk in chunks:
