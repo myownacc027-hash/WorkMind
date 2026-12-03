@@ -16,6 +16,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.backup._safety import backup_root_lock, history_runner_mutex
+from scripts.backup._verify_engine import verify_backup
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
@@ -356,7 +360,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-cleanup", action="store_true",
                         help="Do not delete test resources after successful restore test.")
     args = parser.parse_args(argv)
+    try:
+        with history_runner_mutex(), backup_root_lock(Path(args.backup_path).absolute().parent):
+            return _restore_locked(args)
+    except (OSError, RuntimeError) as exc:
+        logger.error("RESTORE BLOCKED: %s", exc)
+        return 1
 
+
+def _restore_locked(args) -> int:
     from datetime import datetime
     today = datetime.now().strftime("%Y%m%d")
 
@@ -365,6 +377,11 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Backup path not found: %s", backup_path)
         return 1
 
+    # Never restore an incomplete or unverified archive. Rebuild-only is
+    # explicitly labelled; restoring Qdrant itself remains a separate step.
+    if not verify_backup(backup_path, verify_all_hashes=True, allow_rebuild=True):
+        logger.error("Backup preflight failed")
+        return 1
     # Load manifest
     try:
         manifest = load_manifest(backup_path)
@@ -401,6 +418,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
+        if not args.dry_run:
+            from scripts.backup._backup_engine import assert_idle_writers
+            assert_idle_writers()
         # 1. PostgreSQL restore
         pg_result = restore_postgres(
             backup_path, target_db,
