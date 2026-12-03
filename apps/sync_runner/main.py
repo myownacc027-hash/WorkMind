@@ -11,6 +11,7 @@ import structlog
 import typer
 
 from apps.attachment_processor.worker import run_attachment_batch
+from apps.attachment_processor.parser_host import ParserHost
 from apps.outlook_collector.outlook import (
     OutlookCollectorError,
     collect_mail,
@@ -462,24 +463,26 @@ def sync(
                 "deferred": 0,
                 "chunks": 0,
             }
-            for _ in range(min(max_batches, 10)):
-                attachment_batch = run_attachment_batch(
-                    SessionLocal,
-                    settings=settings,
-                    batch_size=min(batch_size, 25),
-                )
-                attachment_batches.append(attachment_batch)
-                for key in attachment_totals:
-                    attachment_totals[key] += _integer(
-                        attachment_batch.get(key)
+            with ParserHost() as parser:
+                for _ in range(min(max_batches, 10)):
+                    attachment_batch = run_attachment_batch(
+                        SessionLocal,
+                        settings=settings,
+                        batch_size=min(batch_size, 25),
+                        extractor=parser.extract,
                     )
-                if attachment_batch["claimed"] == 0:
-                    break
-                if (
-                    attachment_batch["claimed"] > 0
-                    and attachment_batch["completed"] == 0
-                ):
-                    break
+                    attachment_batches.append(attachment_batch)
+                    for key in attachment_totals:
+                        attachment_totals[key] += _integer(
+                            attachment_batch.get(key)
+                        )
+                    if attachment_batch["claimed"] == 0:
+                        break
+                    if (
+                        attachment_batch["claimed"] > 0
+                        and attachment_batch["completed"] == 0
+                    ):
+                        break
 
             attachment_queue_drained = bool(
                 attachment_batches
