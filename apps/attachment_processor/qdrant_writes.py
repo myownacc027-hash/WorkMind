@@ -10,6 +10,7 @@ import httpx
 import structlog
 from qdrant_client import models
 from qdrant_client.http.exceptions import ResponseHandlingException
+from packages.search.read_retry import retry_qdrant_read
 
 logger = structlog.get_logger(__name__)
 
@@ -74,10 +75,12 @@ def _retry_mutation(action, request, *, point_ids) -> bool:
 def verify_payloads(client, *, collection: str, expected: dict[str, dict]) -> None:
     if not expected:
         return
-    received = client.retrieve(
-        collection_name=collection, ids=list(expected),
-        with_payload=True, with_vectors=False,
-        timeout=WRITE_TIMEOUT_SECONDS,
+    received = retry_qdrant_read(
+        lambda: client.retrieve(
+            collection_name=collection, ids=list(expected),
+            with_payload=True, with_vectors=False, timeout=WRITE_TIMEOUT_SECONDS,
+        ),
+        action="verify_written_payloads",
     )
     actual = {str(point.id): point.payload for point in received}
     if set(actual) != set(expected) or any(
