@@ -81,9 +81,10 @@ def test_required_journal_failure_is_fatal(tmp_path, monkeypatch):
     snapshot = tmp_path / "status.json"
     journal = tmp_path / "audit.jsonl"
     original = Path.open
+    monkeypatch.setattr(common.time, "sleep", lambda _: None)
 
     def fail_journal(self, *args, **kwargs):
-        if self == journal:
+        if self == journal or self.name.startswith("audit.jsonl.fallback-"):
             raise sharing_error()
         return original(self, *args, **kwargs)
 
@@ -327,3 +328,75 @@ def test_parser_rejection_requires_intact_cas_when_present(tmp_path, monkeypatch
         session.commit.assert_not_called()
     qdrant.assert_not_called()
     assert (tmp_path / "sample.pdf").read_bytes() == b"fixture"
+
+
+def test_locked_primary_audit_uses_exclusive_fallback(tmp_path, monkeypatch):
+    snapshot = tmp_path / "status.json"
+    journal = tmp_path / "audit.jsonl"
+    original = Path.open
+    monkeypatch.setattr(common.time, "sleep", lambda _: None)
+
+    def locked_primary(self, *args, **kwargs):
+        if self == journal:
+            raise sharing_error()
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", locked_primary)
+    warning = common.write_json_status(snapshot, journal, {"completed": 5, "monitoring_warnings": 0})
+    assert "Primary audit journal unavailable" in warning
+    fallback, = tmp_path.glob("audit.jsonl.fallback-*.jsonl")
+    record = json.loads(fallback.read_text(encoding="utf-8"))
+    assert record["completed"] == 5
+    assert record["monitoring_warnings"] == 1
+    assert record["monitoring_warning"] == warning
+
+
+@pytest.mark.parametrize("existing_qdrant_points", [0, 1])
+def test_unexpected_parser_failure_deferred_only_if_no_existing_index(
+    tmp_path, monkeypatch, existing_qdrant_points,
+):
+    import hashlib
+
+    jobs, items, session, factory, settings = batch_fixture(tmp_path, monkeypatch)
+    attachment = items[jobs[0].source_id]
+    attachment.stored_object = SimpleNamespace(
+        size_bytes=len(b"fixture"), sha256=hashlib.sha256(b"fixture").hexdigest(),
+    )
+    settings.qdrant_collection = "test_only"
+    client = factory.return_value
+    client.collection_exists.return_value = True
+    client.count.return_value = SimpleNamespace(count=existing_qdrant_points)
+    error = AttachmentExtractionError("unexpected malformed data")
+    error.__cause__ = AssertionError("a new parser assertion")
+    monkeypatch.setattr(worker, "extract_attachment", Mock(side_effect=[
+        error, ExtractionResult(status="unsupported", text="", method=None, metadata={}),
+    ]))
+    if existing_qdrant_points:
+        with pytest.raises(worker.AttachmentIntegrityError, match="already has Qdrant points"):
+            worker._process_claimed_batch(session, job_ids=[j.id for j in jobs], settings=settings)
+        session.commit.assert_not_called()
+    else:
+        result = worker._process_claimed_batch(session, job_ids=[j.id for j in jobs], settings=settings)
+        assert result["completed"] == 2 and result["deferred"] == 1
+        assert result["indexed"] == result["chunks"] == result["failed"] == 0
+        assert attachment.processing_status == "deferred"
+        assert attachment.metadata_json["retry_required"] is True
+        assert jobs[0].status == "completed"
+        assert jobs[0].last_error
+        session.commit.assert_called_once()
+    client.count.assert_called_once()
+    assert client.count.call_args.kwargs["exact"] is True
+    client.upsert.assert_not_called()
+    client.delete.assert_not_called()
+    assert (tmp_path / "sample.pdf").read_bytes() == b"fixture"
+
+
+def test_unexpected_parser_failure_without_cas_reference_is_fatal(tmp_path, monkeypatch):
+    jobs, items, session, factory, settings = batch_fixture(tmp_path, monkeypatch)
+    error = AttachmentExtractionError("bad input")
+    error.__cause__ = ValueError("unexpected parser failure")
+    monkeypatch.setattr(worker, "extract_attachment", Mock(side_effect=error))
+    with pytest.raises(worker.AttachmentIntegrityError, match="no verified CAS"):
+        worker._process_claimed_batch(session, job_ids=[jobs[0].id], settings=settings)
+    session.commit.assert_not_called()
+    factory.assert_not_called()
