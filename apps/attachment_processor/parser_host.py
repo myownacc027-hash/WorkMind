@@ -7,6 +7,8 @@ This is process isolation for reliability, not a security sandbox.
 from __future__ import annotations
 
 import json
+import os
+import time
 import queue
 import subprocess
 import sys
@@ -33,11 +35,43 @@ def _encode(value: dict) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
 
 
+def _watch_parent(parent_pid: int) -> None:
+    # Parent crash must not leave a hanging parser holding a log pipe
+    # or consuming resources. No other process is terminated.
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, parent_pid)
+        if not handle:
+            os._exit(3)
+        try:
+            kernel.WaitForSingleObject(handle, 0xFFFFFFFF)
+        finally:
+            kernel.CloseHandle(handle)
+        os._exit(3)
+    while os.getppid() == parent_pid:
+        time.sleep(1)
+    os._exit(3)
+
+
 def _child_main() -> int:
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        return 2
+    parent_pid = int(sys.argv[1])
+    if os.getppid() != parent_pid:
+        return 3
+    threading.Thread(target=_watch_parent, args=(parent_pid,), daemon=True).start()
     protocol = sys.stdout.buffer
     # Third-party parser diagnostics must never enter the response stream.
     sys.stdout = sys.stderr
     for line in sys.stdin.buffer:
+        request = None
         try:
             request = json.loads(line)
             result = extract_for_index(
@@ -67,9 +101,10 @@ class ParserHost:
             raise ValueError("Parser timeout must be positive")
         self.timeout_seconds = timeout_seconds
         self._command = _command or [
-            sys.executable, "-u", "-m", "apps.attachment_processor.parser_host",
+            sys.executable, "-u", "-m", "apps.attachment_processor.parser_host", str(os.getpid()),
         ]
         self._process = None
+        self._stderr_thread = None
 
     def __enter__(self):
         return self
@@ -86,9 +121,27 @@ class ParserHost:
             return self._process
         self._process = subprocess.Popen(
             self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=None, shell=False,
+            stderr=subprocess.PIPE, shell=False,
         )
-        return self._process
+        process = self._process
+
+        def drain_stderr():
+            assert process.stderr is not None
+            try:
+                for line in process.stderr:
+                    # Independent pipe: a failed parent never leaves the
+                    # coordinator's redirected stderr handle in the child.
+                    try:
+                        sys.stderr.write(line.decode("utf-8", errors="replace"))
+                        sys.stderr.flush()
+                    except (OSError, ValueError, UnicodeError):
+                        pass
+            except OSError:
+                pass
+
+        self._stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        self._stderr_thread.start()
+        return process
 
     def _stop(self, thread=None):
         process = self._process
@@ -108,10 +161,15 @@ class ParserHost:
             thread.join(timeout=5)
             if thread.is_alive():
                 raise ParserHostError("Parser I/O did not stop after child termination")
-        for stream in (process.stdin, process.stdout):
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=5)
+            if self._stderr_thread.is_alive():
+                raise ParserHostError("Parser diagnostic pipe did not drain")
+        for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
         self._process = None
+        self._stderr_thread = None
 
     def close(self):
         self._stop()
