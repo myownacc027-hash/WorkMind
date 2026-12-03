@@ -20,6 +20,7 @@ from packages.database.session import SessionLocal
 from packages.processing.embeddings import embed_texts
 from packages.search.indexer import ensure_collection, upsert_chunks
 from packages.search.qdrant import get_qdrant_client
+from packages.search.read_retry import retry_qdrant_read
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -67,8 +68,10 @@ def check(
             ).all()
         )
 
-    client = get_qdrant_client()
-    collection_exists = client.collection_exists(settings.qdrant_collection)
+    client = get_qdrant_client(timeout=150)
+    collection_exists = retry_qdrant_read(
+        lambda: client.collection_exists(settings.qdrant_collection), action="check_collection",
+    )
     if not collection_exists:
         _json({
             "ok": False,
@@ -78,13 +81,16 @@ def check(
         })
         raise typer.Exit(2)
 
-    info = client.get_collection(settings.qdrant_collection)
+    info = retry_qdrant_read(
+        lambda: client.get_collection(settings.qdrant_collection), action="check_collection_info",
+    )
     point_ids = [str(row.qdrant_point_id) for row in sample]
-    retrieved = client.retrieve(
-        collection_name=settings.qdrant_collection,
-        ids=point_ids,
-        with_payload=True,
-        with_vectors=False,
+    retrieved = retry_qdrant_read(
+        lambda: client.retrieve(
+            collection_name=settings.qdrant_collection, ids=point_ids,
+            with_payload=True, with_vectors=False, timeout=120,
+        ),
+        action="check_sample",
     )
     by_id = {str(point.id): point for point in retrieved}
     missing: list[str] = []
@@ -107,6 +113,13 @@ def check(
             })
 
     points_count = getattr(info, "points_count", None)
+    if points_count != indexed_rows:
+        # Collection info can lag. Before declaring a discrepancy, use
+        # an independent exact count; never ignore a real mismatch.
+        points_count = retry_qdrant_read(
+            lambda: client.count(collection_name=settings.qdrant_collection, exact=True, timeout=120).count,
+            action="confirm_count_delta",
+        )
     count_delta = (
         int(points_count) - indexed_rows
         if points_count is not None
