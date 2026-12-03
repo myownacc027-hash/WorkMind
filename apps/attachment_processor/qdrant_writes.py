@@ -9,7 +9,7 @@ import time
 import httpx
 import structlog
 from qdrant_client import models
-from qdrant_client.http.exceptions import ResponseHandlingException
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from packages.search.read_retry import retry_qdrant_read
 
 logger = structlog.get_logger(__name__)
@@ -21,7 +21,7 @@ _RETRYABLE_TRANSPORT = (
     httpx.NetworkError,
     httpx.RemoteProtocolError,
 )
-_RETRYABLE_EXCEPTIONS = (ResponseHandlingException,) + _RETRYABLE_TRANSPORT
+_RETRYABLE_EXCEPTIONS = (ResponseHandlingException, UnexpectedResponse) + _RETRYABLE_TRANSPORT
 
 
 class QdrantWriteNotConfirmed(RuntimeError):
@@ -30,7 +30,9 @@ class QdrantWriteNotConfirmed(RuntimeError):
 
 def _transport_failure(exc: Exception) -> bool:
     cause = exc.source if isinstance(exc, ResponseHandlingException) else exc
-    return isinstance(cause, _RETRYABLE_TRANSPORT)
+    return isinstance(cause, _RETRYABLE_TRANSPORT) or (
+        isinstance(cause, UnexpectedResponse) and cause.status_code in (408, 429, 502, 503, 504)
+    )
 
 
 def _completed_update(operation, *, action: str) -> bool:
