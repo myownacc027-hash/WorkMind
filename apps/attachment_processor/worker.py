@@ -3,14 +3,11 @@ from __future__ import annotations
 import hashlib
 import math
 import uuid
-import zipfile
 from datetime import UTC, datetime
 from itertools import islice
-from xml.etree import ElementTree
 from typing import Callable, Iterable, Iterator, TypeVar
 
 import structlog
-from pypdf.errors import PdfReadError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -21,10 +18,11 @@ from packages.database.models import (
     EmailMessage,
     ProcessingJob,
 )
-from packages.processing.attachments import (
-    AttachmentExtractionError,
-    ExtractionResult,
-    extract_attachment,
+from packages.processing.attachments import extract_attachment
+from apps.attachment_processor.extraction_policy import (
+    extract_for_index,
+    local_document_failure as _local_document_failure,
+    retry_sharing,
 )
 from packages.processing.chunking import (
     build_attachment_document,
@@ -49,14 +47,7 @@ class AttachmentIntegrityError(RuntimeError):
     """Stop: source, queue, or index invariants are not satisfied."""
 
 
-_DOCUMENT_ERRORS = (PdfReadError, zipfile.BadZipFile, ElementTree.ParseError)
-_TERMINAL_RESULTS = {"unsupported", "protected", "too_large", "empty_no_text", "corrupt"}
-
-
-def _local_document_failure(exc: AttachmentExtractionError) -> bool:
-    # Only a positively identified parser failure, not a generic exception,
-    # an OS failure, a dependency problem, or a failed database operation.
-    return isinstance(exc.__cause__, _DOCUMENT_ERRORS)
+_TERMINAL_RESULTS = {"unsupported", "protected", "too_large", "empty_no_text", "corrupt", "deferred"}
 
 
 def _validate_vectors(rows, point_ids, vectors) -> None:
@@ -220,6 +211,7 @@ def _process_claimed_batch(
     attachment_row_counts: dict[uuid.UUID, int] = {}
     failed_jobs = 0
     terminal_without_chunks = 0
+    deferred_jobs = 0
 
     for job in jobs:
         attachment = session.get(Attachment, job.source_id)
@@ -255,44 +247,37 @@ def _process_claimed_batch(
         attachment.processing_status = "processing"
         attachment.last_error = None
 
-        try:
-            result = extract_attachment(
-                path,
-                max_bytes=settings.attachment_max_bytes,
-                max_chars=settings.attachment_max_extracted_chars,
-                supported_extensions=(
-                    settings.attachment_supported_extensions
-                ),
-                filename_hint=attachment.filename,
-            )
-        except AttachmentExtractionError as exc:
-            if existing or not _local_document_failure(exc):
-                raise
-            result = ExtractionResult(
-                status="corrupt",
-                text="",
-                method=None,
-                metadata={"parser_error": type(exc.__cause__).__name__},
-                error=str(exc),
-            )
+        result = extract_for_index(
+            extract_attachment, path,
+            max_bytes=settings.attachment_max_bytes,
+            max_chars=settings.attachment_max_extracted_chars,
+            supported_extensions=settings.attachment_supported_extensions,
+            filename_hint=attachment.filename,
+        )
 
         if result.status != "extracted":
             if existing or result.status not in _TERMINAL_RESULTS:
                 raise AttachmentIntegrityError(
                     f"Cannot safely finalize attachment {attachment.id}: {result.status}"
                 )
-            if result.status == "corrupt":
-                # A parser rejection must not hide a changed CAS original,
-                # including same-size corruption. Recovery already hashes
-                # every original before extraction.
-                if recovery_orphans is None and attachment.stored_object is not None and (
-                    sha256_file(path) != attachment.stored_object.sha256
+            if result.status in ("corrupt", "deferred"):
+                # A deferred document is a durable non-indexed outcome,
+                # not permission to hide a missing or damaged CAS original.
+                stored = attachment.stored_object
+                if result.status == "deferred" and stored is None:
+                    raise AttachmentIntegrityError(f"Deferred document has no verified CAS reference: {attachment.id}")
+                if recovery_orphans is None and stored is not None and (
+                    retry_sharing(lambda: sha256_file(path), action="verify_rejected_original") != stored.sha256
                 ):
                     raise AttachmentIntegrityError(f"Corrupt document CAS hash mismatch: {attachment.id}")
+                if result.status == "deferred":
+                    deferred_jobs += 1
                 logger.warning(
-                    "attachment_document_error",
+                    "attachment_document_deferred" if result.status == "deferred" else "attachment_document_error",
                     job_id=str(job.id),
                     attachment_id=str(attachment.id),
+                    parser_error=result.metadata.get("parser_error"),
+                    parser_location=result.metadata.get("parser_location"),
                     error=result.error,
                 )
             _terminal_job(
@@ -323,9 +308,9 @@ def _process_claimed_batch(
             / f"{attachment.id}.txt"
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(
-            result.text,
-            encoding="utf-8",
+        retry_sharing(
+            lambda: output_path.write_text(result.text, encoding="utf-8"),
+            action="write_extracted_text",
         )
 
         chunks = attachment_chunks(attachment, message, result.text, settings)
@@ -469,6 +454,7 @@ def _process_claimed_batch(
         jobs=len(jobs),
         indexed=len(successful_jobs),
         terminal=terminal_without_chunks,
+        deferred=deferred_jobs,
         failed=failed_jobs,
         chunks=len(rows),
     )
@@ -477,6 +463,7 @@ def _process_claimed_batch(
         "failed": failed_jobs,
         "indexed": len(successful_jobs),
         "terminal": terminal_without_chunks,
+        "deferred": deferred_jobs,
         "chunks": len(rows),
     }
 
@@ -516,6 +503,7 @@ def run_attachment_batch(
             "failed": 0,
             "indexed": 0,
             "terminal": 0,
+            "deferred": 0,
             "chunks": 0,
         }
 
