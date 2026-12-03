@@ -213,6 +213,7 @@ def _process_claimed_batch(
     recovery_orphans: dict[str, dict] | None = None,
     recovery_prepared: Callable[[dict[str, dict]], None] | None = None,
     recovery_written: Callable[[dict[str, dict]], None] | None = None,
+    extractor=None,
 ) -> dict[str, int]:
     jobs = [
         session.get(ProcessingJob, job_id)
@@ -268,7 +269,7 @@ def _process_claimed_batch(
         attachment.last_error = None
 
         result = extract_for_index(
-            extract_attachment, path,
+            extractor or extract_attachment, path,
             max_bytes=settings.attachment_max_bytes,
             max_chars=settings.attachment_max_extracted_chars,
             supported_extensions=settings.attachment_supported_extensions,
@@ -495,6 +496,7 @@ def run_attachment_batch(
     *,
     settings: Settings,
     batch_size: int,
+    extractor=None,
 ) -> dict[str, int]:
     run_dir = getattr(settings, "run_dir", None)
     if run_dir is not None and (run_dir / "attachment-recovery-in-progress.json").exists():
@@ -535,6 +537,7 @@ def run_attachment_batch(
                 session,
                 job_ids=job_ids,
                 settings=settings,
+                extractor=extractor,
             )
         return {
             "claimed": len(job_ids),
