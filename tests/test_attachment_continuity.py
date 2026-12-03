@@ -146,7 +146,8 @@ def test_real_parser_host_roundtrip_and_reuse(tmp_path):
 
 def _fake_command(script):
     # Avoid Windows venv redirector for the synthetic process as well.
-    return [getattr(sys, "_base_executable", sys.executable), "-S", "-u", "-c", script]
+    ready = 'import os,json; print(json.dumps({"ready":True,"pid":os.getpid()}),flush=True)\n'
+    return [getattr(sys, "_base_executable", sys.executable), "-S", "-u", "-c", ready + script]
 
 
 def test_parser_timeout_kills_only_owned_reader_and_next_document_continues(tmp_path):
@@ -214,3 +215,15 @@ def test_index_check_confirms_approximate_mismatch_and_preserves_real_failure(mo
     assert value["count_delta"] == exact_count - 1
     assert result.exit_code == (0 if exact_count == 1 else 1)
     assert client.count.call_args.kwargs["exact"] is True
+
+
+def test_parser_startup_timeout_is_not_a_document_deferral(tmp_path, monkeypatch):
+    from apps.attachment_processor import parser_host
+    monkeypatch.setattr(parser_host, "STARTUP_TIMEOUT_SECONDS", 1)
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"fixture")
+    command = [getattr(sys, "_base_executable", sys.executable), "-S", "-u", "-c", "import time; time.sleep(120)"]
+    with ParserHost(2, _command=command) as host:
+        with pytest.raises(ParserHostError, match="startup timed out"):
+            _extract(host, path, "sample.txt")
+        assert host._process is None
