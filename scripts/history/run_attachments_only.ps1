@@ -105,7 +105,7 @@ function Save-State {
             if ($delay) { Start-Sleep -Milliseconds $delay }
             try {
                 if ([System.IO.File]::Exists($statePath)) {
-                    [System.IO.File]::Replace($tempPath, $statePath, $null)
+                    [System.IO.File]::Replace($tempPath, $statePath, ($statePath + '.previous'))
                 } else {
                     [System.IO.File]::Move($tempPath, $statePath)
                 }
