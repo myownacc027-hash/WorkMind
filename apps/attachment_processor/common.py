@@ -19,6 +19,18 @@ def _windows_sharing_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) in (5, 32, 33)
 
 
+def _open_with_sharing_retry(path: Path, mode: str):
+    # Retry only open, before any bytes have been written. Never repeat
+    # a partially written journal entry or exclusive completion receipt.
+    for attempt in range(len(_REPLACE_DELAYS) + 1):
+        try:
+            return path.open(mode, encoding="utf-8")
+        except OSError as exc:
+            if not _windows_sharing_error(exc) or attempt == len(_REPLACE_DELAYS):
+                raise
+            time.sleep(_REPLACE_DELAYS[attempt])
+
+
 def _publish_live_status(status_file: Path, value: dict[str, Any]) -> str | None:
     temporary = status_file.with_name(
         f".{status_file.name}.{uuid.uuid4().hex}.tmp"
@@ -77,10 +89,26 @@ def write_json_status(
         record["monitoring_warning"] = warning
         if "monitoring_warnings" in record:
             record["monitoring_warnings"] += 1
-    with log_file.open("a", encoding="utf-8") as handle:
+    try:
+        handle = _open_with_sharing_retry(log_file, "a")
+    except OSError as exc:
+        if not _windows_sharing_error(exc):
+            raise
+        # Central journal is locked before any write. Preserve the audit
+        # in a unique sibling receipt instead of stopping an otherwise
+        # committed batch. Disk/write/unknown errors remain fatal.
+        fallback = log_file.with_name(f"{log_file.name}.fallback-{uuid.uuid4().hex}.jsonl")
+        notice = f"Primary audit journal unavailable; record saved to {fallback.name}: {exc}"
+        if warning is None and "monitoring_warnings" in record:
+            record["monitoring_warnings"] += 1
+        warning = f"{warning}; {notice}" if warning else notice
+        record["monitoring_warning"] = warning
+        handle = _open_with_sharing_retry(fallback, "x")
+    with handle:
         handle.write(
             json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         )
+        handle.flush()
     if warning is not None:
         logger.warning("%s", warning)
     return warning
@@ -96,6 +124,6 @@ def write_pass_report(
     """
     if path is None:
         return
-    with path.open("x", encoding="utf-8") as handle:
+    with _open_with_sharing_retry(path, "x") as handle:
         json.dump({**value, "exit_code": exit_code}, handle, ensure_ascii=False)
         handle.write("\n")
