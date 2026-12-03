@@ -26,6 +26,10 @@ class EmbeddingServiceError(RuntimeError):
     pass
 
 
+class EmbeddingServiceUnavailable(EmbeddingServiceError):
+    """Exhausted a transient transport or service-readiness budget."""
+
+
 @lru_cache(maxsize=2)
 def _load_model(model_name: str, cache_dir: str):
     try:
@@ -178,7 +182,7 @@ def _embed_via_service(
         try:
             with urllib.request.urlopen(
                 request,
-                timeout=min(remaining, 60.0),
+                timeout=min(remaining, 120.0),
             ) as response:
                 value = _read_json_response(response)
                 vectors = value.get("vectors")
@@ -220,9 +224,9 @@ def _embed_via_service(
             )
             time.sleep(delay)
 
-    raise EmbeddingServiceError(
+    raise EmbeddingServiceUnavailable(
         f"Embedding service is unavailable: {last_error}"
-    )
+    ) from last_error
 
 
 def embed_texts(texts: Iterable[str]) -> list[list[float]]:
