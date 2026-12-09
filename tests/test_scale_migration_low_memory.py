@@ -180,3 +180,40 @@ def test_scratch_port_is_checked_after_each_restart(monkeypatch):
     assert lm.scratch_base("id") == "http://127.0.0.1:50232"
     with pytest.raises(RuntimeError, match="Unsafe scratch port"):
         lm.scratch_base("id")
+
+
+def test_smoke_logging_options_and_cleanup_after_failed_start(monkeypatch):
+    calls = []
+    obj = {"Id": "scratch-id", "Image": "test-image", "Mounts": [],
+           "HostConfig": {"Memory": 1536*1024**2, "MemorySwap": 1536*1024**2},
+           "Config": {"Labels": {}}, "State": {"Running": False}}
+
+    def docker(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("image", "inspect"):
+            return "null"
+        if args[0] == "create":
+            options = [args[i+1] for i, value in enumerate(args) if value == "--log-opt"]
+            assert set(options) == {"max-size=1m", "max-file=1", "compress=false"}
+            assert args[args.index("--log-driver")+1] == "local"
+            label = args[args.index("--label")+1]
+            obj["Config"]["Labels"]["workmind.scale-pilot"] = label.split("=", 1)[1]
+            return "scratch-id"
+        if args == ("inspect", "scratch-id"):
+            return json.dumps([obj])
+        if args == ("start", "scratch-id"):
+            raise RuntimeError("simulated Docker start failure")
+        if args == ("logs", "--tail", "30", "scratch-id"):
+            return "scratch startup diagnostics"
+        if args == ("rm", "scratch-id"):
+            return "scratch-id"
+        pytest.fail(f"Unexpected Docker call: {args}")
+
+    monkeypatch.setattr(lm.p, "docker", docker)
+    with pytest.raises(RuntimeError, match="simulated Docker start failure"):
+        lm.smoke("test-image")
+    assert calls[-3:] == [
+        ("logs", "--tail", "30", "scratch-id"),
+        ("inspect", "scratch-id"),
+        ("rm", "scratch-id"),
+    ]

@@ -249,6 +249,7 @@ def smoke(image: str) -> None:
         "--pids-limit", "128", "--restart", "no",
         "--log-driver", "local", "--log-opt", "max-size=1m",
         "--log-opt", "max-file=1",
+        "--log-opt", "compress=false",
         "-e", "QDRANT__TELEMETRY_DISABLED=true",
         "--publish", "127.0.0.1::6333", image,
     )
@@ -291,6 +292,14 @@ def smoke(image: str) -> None:
                                 {"key": "source_type", "match": {"value": "email"}}]}})
         p.require(counted["count"] == 1, "Smoke filtered count mismatch")
         p.say("ISOLATED LOW MEMORY RESTART: PASS")
+    except Exception:
+        # Keep bounded diagnostics before removing the disposable container.
+        try:
+            p.say("ISOLATED CONTAINER LOGS (tail):")
+            p.say(p.docker("logs", "--tail", "30", identity, timeout=15)[:4000])
+        except Exception as exc:
+            p.say("ISOLATED LOGS UNAVAILABLE: " + str(exc))
+        raise
     finally:
         obj = json.loads(p.docker("inspect", identity))[0]
         p.require(obj["Id"] == identity
