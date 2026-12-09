@@ -237,10 +237,20 @@ def isolated(image: str):
                         break
             except (OSError, urllib.error.URLError):
                 pass
+            if docker("inspect", name, "--format", "{{.State.Running}}") != "true":
+                raise RuntimeError("Isolated Qdrant exited during startup")
             time.sleep(2)
         else:
             raise RuntimeError("Isolated Qdrant failed to become ready")
+        say("TEST CONTAINER READY: " + name)
         yield name, base
+    except Exception:
+        try:
+            say("TEST CONTAINER LOGS (tail):")
+            say(docker("logs", "--tail", "30", name)[:4000])
+        except Exception:
+            pass
+        raise
     finally:
         # Never remove a container based only on a name or prefix.
         result = subprocess.run(
@@ -464,34 +474,35 @@ def main() -> None:
     )) or {}
     require(set(volume_paths) <= {"/qdrant/storage", "/qdrant/snapshots", "/tmp"},
             "Source image declares unexpected volume paths")
-    embeddings = query_vectors()
-    records = sample(args.expected_points, args.sample_size)
-    distribution = dict(collections.Counter(r[1] for r in records.values()))
-    say("SAMPLE SOURCE COUNTS: " + json.dumps(distribution))
-    require(all(distribution.get(s, 0) >= 250 for s in ("email", "attachment")),
-            "Sample too small for filtered comparisons")
-    references: dict = {}
-    result = {
-        "status": "sample_comparison_complete",
-        "source_points": args.expected_points, "sample_points": len(records),
-        "sample_distribution": distribution, "dimension": DIMENSION,
-        "original_vector_bytes": len(records) * DIMENSION * 4,
-        "estimated_int8_vector_bytes": len(records) * DIMENSION,
-        "test_storage_limit_mib": 768, "test_memory_limit_mib": 1536,
-        "limitations": [
-            "Disjoint UUID windows, not guaranteed random sampling.",
-            "RAM-backed isolated sample; not a full-scale disk IO benchmark.",
-            "Recall against exact search on the same sample, not business relevance.",
-            "Both sample graphs have payload indexes; this does not isolate the effect of those indexes.",
-            "Reduced indexing/full-scan thresholds ensure sample ANN construction.",
-            "No production payload text or production settings changed.",
-        ],
-        "phases": {},
-    }
     for quantized in (False, True):
         phase = "int8" if quantized else "float32"
         say("=== " + phase.upper() + " ===")
         with isolated(image) as (container, base):
+            if not quantized:
+                embeddings = query_vectors()
+                records = sample(args.expected_points, args.sample_size)
+                distribution = dict(collections.Counter(r[1] for r in records.values()))
+                say("SAMPLE SOURCE COUNTS: " + json.dumps(distribution))
+                require(all(distribution.get(s, 0) >= 250 for s in ("email", "attachment")),
+                        "Sample too small for filtered comparisons")
+                references: dict = {}
+                result = {
+                    "status": "sample_comparison_complete",
+                    "source_points": args.expected_points, "sample_points": len(records),
+                    "sample_distribution": distribution, "dimension": DIMENSION,
+                    "original_vector_bytes": len(records) * DIMENSION * 4,
+                    "estimated_int8_vector_bytes": len(records) * DIMENSION,
+                    "test_storage_limit_mib": 768, "test_memory_limit_mib": 1536,
+                    "limitations": [
+                        "Disjoint UUID windows, not guaranteed random sampling.",
+                        "RAM-backed isolated sample; not a full-scale disk IO benchmark.",
+                        "Recall against exact search on the same sample, not business relevance.",
+                        "Both sample graphs have payload indexes; this does not isolate the effect of those indexes.",
+                        "Reduced indexing/full-scan thresholds ensure sample ANN construction.",
+                        "No production payload text or production settings changed.",
+                    ],
+                    "phases": {},
+                }
             info = build(base, records, quantized)
             result["phases"][phase] = {
                 "indexed_vectors": info["indexed_vectors_count"],
