@@ -1,0 +1,106 @@
+"""Migration configuration and read-after-write validators.
+
+This module contains no network or disk mutation. The smoke runner exercises
+these exact request bodies against a small isolated Qdrant instance.
+"""
+from __future__ import annotations
+
+import math
+
+REQUIRED_FIELDS = ("source_type", "source_id")
+QUANTILE = 0.99
+MAX_SEGMENT_KIB = 2_200_000
+TARGET_SEGMENTS = 21
+INDEX_THREADS = 4
+
+
+def optimizer_patch(jobs: int) -> dict:
+    if jobs not in (0, 1):
+        raise ValueError("Only zero or one optimizer job is allowed")
+    return {"optimizers_config": {"max_optimization_threads": jobs}}
+
+
+def migration_patch(*, smoke: bool = False) -> dict:
+    # Keep indexing disabled until both payload indexes and all target
+    # settings have been verified. Use the unnamed vector selector.
+    return {
+        "vectors": {"": {"on_disk": True}},
+        "quantization_config": {
+            "scalar": {"type": "int8", "quantile": QUANTILE, "always_ram": True},
+        },
+        "hnsw_config": {"max_indexing_threads": INDEX_THREADS},
+        "optimizers_config": {
+            "max_optimization_threads": 0,
+            "max_segment_size": 24_000 if smoke else MAX_SEGMENT_KIB,
+            "default_segment_number": 2 if smoke else TARGET_SEGMENTS,
+        },
+    }
+
+
+def payload_index(field: str) -> dict:
+    if field not in REQUIRED_FIELDS:
+        raise ValueError("Unexpected payload index")
+    return {"field_name": field, "field_schema": "keyword"}
+
+
+def require(ok: bool, message: str) -> None:
+    if not ok:
+        raise RuntimeError(message)
+
+
+def verify_baseline(info: dict, expected: int) -> None:
+    require(info["status"] == "green", "Collection must be green")
+    require(info["optimizer_status"] == "ok", "Optimizer unhealthy")
+    require(info["points_count"] == expected, "Unexpected point count")
+    cfg = info["config"]
+    v = cfg["params"]["vectors"]
+    require(v["size"] == 384 and v["distance"].lower() == "cosine",
+            "Unexpected vector configuration")
+    require(not v.get("on_disk"), "Unexpected original-vector storage")
+    require(cfg.get("quantization_config") is None, "Already quantized")
+    require(cfg["params"]["shard_number"] == 1
+            and cfg["params"]["replication_factor"] == 1,
+            "Expected single-node single-shard collection")
+    require(cfg["params"]["on_disk_payload"] is True, "Unexpected payload storage")
+    require(cfg["hnsw_config"]["m"] == 16
+            and cfg["hnsw_config"]["ef_construct"] == 100
+            and cfg["hnsw_config"]["on_disk"] is False,
+            "Unexpected baseline HNSW")
+    require(not info["payload_schema"], "Expected baseline without payload indexes")
+
+
+def verify_indexes(info: dict, expected: int, fields=REQUIRED_FIELDS) -> None:
+    schema = info["payload_schema"]
+    for field in fields:
+        require(field in schema, f"Payload index absent: {field}")
+        require(schema[field]["data_type"] == "keyword", f"Wrong index type: {field}")
+        require(schema[field]["points"] == expected, f"Incomplete payload index: {field}")
+
+
+def verify_target(info: dict, expected: int, *, jobs: int, smoke: bool = False) -> None:
+    cfg = info["config"]
+    v = cfg["params"]["vectors"]
+    require(v["size"] == 384 and v["distance"].lower() == "cosine"
+            and v["on_disk"] is True, "Original-vector storage mismatch")
+    scalar = cfg["quantization_config"]["scalar"]
+    require(scalar["type"] == "int8" and scalar["always_ram"] is True
+            and math.isclose(scalar["quantile"], QUANTILE, abs_tol=1e-6),
+            "Quantization configuration mismatch")
+    hnsw = cfg["hnsw_config"]
+    require(hnsw["m"] == 16 and hnsw["ef_construct"] == 100
+            and hnsw["on_disk"] is False
+            and hnsw["max_indexing_threads"] == INDEX_THREADS,
+            "HNSW target mismatch")
+    opt = cfg["optimizer_config"]
+    require(opt["max_optimization_threads"] == jobs, "Optimizer job limit mismatch")
+    require(opt["max_segment_size"] == (24_000 if smoke else MAX_SEGMENT_KIB),
+            "Segment size setting mismatch")
+    require(opt["default_segment_number"] == (2 if smoke else TARGET_SEGMENTS),
+            "Segment count target mismatch")
+    require(cfg["params"]["on_disk_payload"] is True, "Payload storage changed")
+    verify_indexes(info, expected)
+
+
+def search_params() -> dict:
+    return {"exact": False, "hnsw_ef": 2048,
+            "quantization": {"ignore": False, "rescore": True, "oversampling": 2.0}}
