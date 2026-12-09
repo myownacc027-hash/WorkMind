@@ -70,7 +70,8 @@ def verify_baseline(info: dict, expected: int) -> None:
     require(not info["payload_schema"], "Expected baseline without payload indexes")
 
 
-def verify_paused_source_type(info: dict, expected: int, original_config: dict) -> None:
+def verify_paused_source_type(info: dict, expected: int, original_config: dict, *,
+                              observe_counter_overcount: bool = False) -> None:
     """Only the previously verified pause and first index may have changed."""
     paused_config = copy.deepcopy(original_config)
     paused_config["optimizer_config"]["max_optimization_threads"] = 0
@@ -83,8 +84,11 @@ def verify_paused_source_type(info: dict, expected: int, original_config: dict) 
     if "source_type" in schema:
         field = schema["source_type"]
         require(field["data_type"] == "keyword", "Unexpected source_type index type")
-        require(type(field["points"]) is int and 0 <= field["points"] <= expected,
+        require(type(field["points"]) is int and field["points"] >= 0
+                and (observe_counter_overcount or field["points"] <= expected),
                 "Invalid source_type index coverage")
+        # Observation-only flag is NOT sufficient to verify index completeness.
+        # All existing migration paths retain the strict default.
 
 def verify_indexes(info: dict, expected: int, fields=REQUIRED_FIELDS) -> None:
     schema = info["payload_schema"]

@@ -227,6 +227,7 @@ def valid_smoke_state():
         "payload_schema": {"source_type": {"data_type": "keyword", "points": 2}},
         "reported_points": 2, "exact_count": 2,
         "filter_counts": {"email": 1, "document": 1},
+        "filtered_ids": {"email": [1], "document": [2]},
         "points": copy.deepcopy(lm.SMOKE_POINTS),
     }
 
@@ -279,3 +280,59 @@ def test_persisted_config_diff_includes_added_and_removed_keys():
     assert lm.differing_paths({"a": 1, "b": {"x": 2}},
                               {"b": {"x": 3, "y": 4}}, "persisted") == [
         "persisted.a", "persisted.b.x", "persisted.b.y"]
+
+
+def segment_telemetry(points, indexed):
+    return {"collections": {"collections": [{
+        "id": "test", "shards": [{"id": 0, "remote": [], "local": {
+            "segments": [{"info": {"num_points": n, "index_schema": (
+                {"source_type": {"data_type": "keyword", "points": k}}
+                if k is not None else {})}} for n, k in zip(points, indexed)]
+        }}]
+    }]}}
+
+
+@pytest.mark.parametrize("indexed, aggregate, anomaly", [
+    ([1, 1], 2, False), ([2, 2], 4, True), ([3, 1], 4, True),
+])
+def test_segment_counter_is_observation_not_completeness_certificate(indexed, aggregate, anomaly):
+    evidence = lm.segment_index_evidence(segment_telemetry([1, 1], indexed),
+                                         "test", 2, 2, aggregate)
+    assert evidence["counter_overcount"] is anomaly
+
+
+@pytest.mark.parametrize("points, indexed, aggregate", [
+    ([1, 1], [4, None], 4),  # global schema can hide a missing segment index
+    ([1, 1], [4, 0], 4),     # overcount cannot hide undercoverage elsewhere
+    ([1, 1], [2, 2], 3),     # inconsistent aggregate
+    ([2, 1], [2, 1], 3),     # inconsistent total
+    ([2, 0], [2, 1], 3),     # indexed points on empty segment
+])
+def test_segment_evidence_rejects_bad_coverage(points, indexed, aggregate):
+    with pytest.raises(RuntimeError):
+        lm.segment_index_evidence(segment_telemetry(points, indexed), "test", 2, 2, aggregate)
+
+
+def test_observed_restart_overcount_not_accepted_in_initial_smoke():
+    state = valid_smoke_state()
+    state["payload_schema"]["source_type"]["points"] = 4
+    assert lm.smoke_errors(state) == ["payload index coverage"]
+    assert lm.smoke_errors(state, observe_restart_counter=True) == []
+    state["filtered_ids"]["email"] = [2]
+    assert lm.smoke_errors(state, observe_restart_counter=True) == ["filtered point identities"]
+    state["payload_schema"]["source_type"]["points"] = 3
+    assert "payload index coverage" in lm.smoke_errors(state, observe_restart_counter=True)
+
+
+def test_legacy_production_validators_remain_strict():
+    config = {"optimizer_config": {"max_optimization_threads": None}}
+    paused = copy.deepcopy(config)
+    paused["optimizer_config"]["max_optimization_threads"] = 0
+    info = {"config": paused, "status": "green", "optimizer_status": "ok",
+            "points_count": 2, "payload_schema": {
+                "source_type": {"data_type": "keyword", "points": 4}}}
+    with pytest.raises(RuntimeError, match="Invalid source_type"):
+        lm.m.verify_paused_source_type(info, 2, config)
+    lm.m.verify_paused_source_type(info, 2, config, observe_counter_overcount=True)
+    with pytest.raises(RuntimeError, match="Incomplete payload index"):
+        lm.m.verify_indexes(info, 2, ("source_type",))

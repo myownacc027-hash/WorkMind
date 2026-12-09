@@ -253,6 +253,64 @@ def persisted_smoke_config(identity: str) -> dict:
         return result
 
 
+def segment_index_evidence(telemetry: dict, collection: str, expected: int,
+                           segments_count: int, aggregate: int) -> dict:
+    """Check segment-local schemas, not just the union of collection schemas.
+
+    The reported index counter can overcount after restart. Never equate
+    an overcount to verified completeness; report it as an anomaly.
+    """
+    collections = telemetry["collections"]["collections"]
+    p.require(len(collections) == 1 and collections[0]["id"] == collection,
+              "Unexpected telemetry collection inventory")
+    shards = collections[0]["shards"]
+    p.require(len(shards) == 1 and shards[0]["id"] == 0
+              and not shards[0]["remote"] and shards[0]["local"] is not None,
+              "Unexpected telemetry shard inventory")
+    segments = shards[0]["local"]["segments"]
+    p.require(len(segments) == segments_count and segments_count > 0,
+              "Telemetry segment inventory mismatch")
+    rows = []
+    for segment in segments:
+        info = segment["info"]
+        points = info["num_points"]
+        p.require(type(points) is int and points >= 0, "Invalid segment point count")
+        schema = info["index_schema"]
+        p.require(set(schema) <= {"source_type"}, "Unexpected segment payload index")
+        field = schema.get("source_type")
+        if field is None:
+            p.require(points == 0, "Nonempty segment missing source_type index")
+            indexed = 0
+        else:
+            p.require(field["data_type"] == "keyword", "Wrong segment source_type index type")
+            indexed = field["points"]
+            p.require(type(indexed) is int and indexed >= points,
+                      "Segment reports incomplete source_type coverage")
+            p.require(points > 0 or indexed == 0, "Empty segment reports indexed points")
+        rows.append({"points": points, "reported_indexed": indexed,
+                     "index_present": field is not None})
+    p.require(sum(row["points"] for row in rows) == expected,
+              "Segment point counts differ from exact collection count")
+    p.require(sum(row["reported_indexed"] for row in rows) == aggregate,
+              "Segment index counters differ from collection counter")
+    return {"segments": rows, "reported_indexed": aggregate,
+            "counter_overcount": aggregate > expected}
+
+
+def read_segment_evidence(base: str, collection: str, expected: int,
+                          info: dict) -> dict:
+    p.require((base == p.SOURCE and collection == p.COLLECTION)
+              or (base.startswith("http://127.0.0.1:") and base != p.SOURCE
+                  and collection == p.TEST_COLLECTION),
+              "Unexpected telemetry endpoint")
+    # GET only, bounded by the existing HTTP response size limit.
+    reply = p.http(base + "/telemetry?details_level=4&timeout=60", timeout=90)
+    p.require(reply.get("status") == "ok", "Segment telemetry failed")
+    return segment_index_evidence(reply["result"], collection, expected,
+                                  info["segments_count"],
+                                  info["payload_schema"]["source_type"]["points"])
+
+
 def smoke_state(base: str, phase: str) -> dict:
     path = "/collections/" + p.TEST_COLLECTION
     info = p.qdrant(base, path)
@@ -262,13 +320,19 @@ def smoke_state(base: str, phase: str) -> dict:
         "reported_points": info["points_count"], "segments": info["segments_count"],
         "exact_count": p.qdrant(base, path + "/points/count", "POST",
                                 {"exact": True})["count"],
-        "filter_counts": {},
+        "filter_counts": {}, "filtered_ids": {},
     }
     for field in ("email", "document"):
         result["filter_counts"][field] = p.qdrant(
             base, path + "/points/count", "POST", {"exact": True, "filter": {
                 "must": [{"key": "source_type", "match": {"value": field}}]
             }})["count"]
+        found = p.qdrant(base, path + "/points/scroll", "POST", {
+            "limit": 3, "with_payload": True, "with_vector": False,
+            "filter": {"must": [{"key": "source_type", "match": {"value": field}}]},
+        })
+        result["filtered_ids"][field] = sorted(item["id"] for item in found["points"])
+    result["segment_evidence"] = read_segment_evidence(base, p.TEST_COLLECTION, 2, info)
     points = p.qdrant(base, path + "/points", "POST",
                       {"ids": [1, 2], "with_payload": True, "with_vector": True})
     result["points"] = sorted(points, key=lambda point: point["id"])
@@ -292,7 +356,8 @@ def differing_paths(before, after, path="config") -> list[str]:
     return [] if before == after else [path]
 
 
-def smoke_errors(state: dict, reference: dict | None = None) -> list[str]:
+def smoke_errors(state: dict, reference: dict | None = None, *,
+                 observe_restart_counter: bool = False) -> list[str]:
     errors = []
     config = state["config"]
     if state["status"] not in {"green", "yellow", "grey"} or state["optimizer_status"] != "ok":
@@ -307,7 +372,11 @@ def smoke_errors(state: dict, reference: dict | None = None) -> list[str]:
     field = schema.get("source_type", {})
     if set(schema) != {"source_type"} or field.get("data_type") != "keyword":
         errors.append("payload index schema")
-    if field.get("points") != 2:
+    # Accept only the observed 2 -> 4 restart counter behavior in this
+    # two-point synthetic control. Real collections use segment evidence
+    # and a separate, non-authorizing observation outcome.
+    allowed_counters = {2, 4} if observe_restart_counter else {2}
+    if type(field.get("points")) is not int or field["points"] not in allowed_counters:
         errors.append("payload index coverage")
     # GET collection reports approximate counts. Exact API counts, point
     # identities, payloads and vectors are the authoritative data checks here.
@@ -315,6 +384,8 @@ def smoke_errors(state: dict, reference: dict | None = None) -> list[str]:
         errors.append("exact point count")
     if state["filter_counts"] != {"email": 1, "document": 1}:
         errors.append("exact filtered counts")
+    if state["filtered_ids"] != {"email": [1], "document": [2]}:
+        errors.append("filtered point identities")
     actual = state["points"]
     if len(actual) != 2 or any(
         {key: item.get(key) for key in ("id", "vector", "payload")} != expected
@@ -388,8 +459,15 @@ def smoke(image: str) -> None:
         low = smoke_state(base, "LOW_MEMORY_RESTART")
         p.docker("stop", "--timeout", "-1", identity, timeout=120)
         low_persisted = persisted_smoke_config(identity)
-        ordinary_errors = smoke_errors(ordinary, initial)
-        low_errors = smoke_errors(low, ordinary)
+        ordinary_errors = smoke_errors(ordinary, initial, observe_restart_counter=True)
+        low_errors = smoke_errors(low, ordinary, observe_restart_counter=True)
+        counters = [state["payload_schema"]["source_type"]["points"]
+                    for state in (initial, ordinary, low)]
+        if counters[1] != counters[2]:
+            low_errors.append("low-memory counter differs from ordinary restart")
+        p.say("SMOKE INDEX COUNTERS: " + json.dumps(counters))
+        if counters == [2, 4, 4]:
+            p.say("SMOKE INDEX COUNTER ANOMALY: REPRODUCED ON BOTH RESTARTS")
         persisted_errors = (
             differing_paths(original_persisted, ordinary_persisted, "persisted.normal")
             + differing_paths(ordinary_persisted, low_persisted, "persisted.low_memory")
@@ -492,6 +570,7 @@ def main() -> None:
     slow_started = False
     start_attempted = False
     verified = False
+    counter_anomaly = False
     try:
         fast.thread.start()
         watch.check()
@@ -513,22 +592,46 @@ def main() -> None:
         slow_started = True
         prev.wait_ready(watch)
         info = a.read_info()
-        m.verify_paused_source_type(info, expected, live["before_config"])
+        m.verify_paused_source_type(info, expected, live["before_config"],
+                                    observe_counter_overcount=True)
         a.require_idle()
-        a.wait_index_verified(watch, "source_type", expected)
+        p.require("source_type" in info["payload_schema"],
+                  "source_type index absent after ready; no write allowed")
+        p.say("LIVE SOURCE_TYPE COUNTER: " + json.dumps(info["payload_schema"]))
+        journal.add("recovered_collection_observed", points=info["points_count"],
+                    payload_schema=info["payload_schema"], segments=info["segments_count"])
         fresh = r.preflight(args.project_root, args.vhdx, expected, args.checkpoint,
-                            paused_baseline=live["before_config"])
+                            paused_baseline=live["before_config"],
+                            observe_counter_overcount=True)
         p.require(fresh["database_stats"] == live["database_stats"],
                   "Database statistics changed")
-        counts = prev.verify_source_type_counts(expected)
-        info = a.read_info()
-        m.verify_paused_source_type(info, expected, live["before_config"])
-        m.verify_indexes(info, expected, ("source_type",))
-        a.require_idle()
         watch.check()
-        journal.add("source_type_recovery_verified", counts=counts, points=expected,
+        counts = prev.verify_source_type_counts(expected)
+        # Rule out missing/unexpected source types, in addition to the exact
+        # per-type counts. This is a read-only count request.
+        other = r.live_read(a.COLLECTION_PATH + "/points/count", method="POST",
+                            body={"exact": True, "filter": {"must_not": [
+                                {"key": "source_type", "match": {"any": sorted(counts)}}]}},
+                            timeout=180)
+        p.require(other["count"] == 0, "Points outside expected source types")
+        watch.check()
+        check = a.index_check(args.project_root, expected)
+        watch.check()
+        info = a.read_info()
+        m.verify_paused_source_type(info, expected, live["before_config"],
+                                    observe_counter_overcount=True)
+        a.require_idle()
+        evidence = read_segment_evidence(p.SOURCE, p.COLLECTION, expected, info)
+        counter_anomaly = evidence["counter_overcount"]
+        if not counter_anomaly:
+            m.verify_indexes(info, expected, ("source_type",))
+        p.say("LIVE SOURCE_TYPE SEGMENT EVIDENCE: " + json.dumps(evidence))
+        journal.add("source_type_recovery_observed" if counter_anomaly else
+                    "source_type_recovery_verified", counts=counts, points=expected,
                     collection_status=info["status"], payload_schema=info["payload_schema"],
-                    temporary_local_sha256=sha(LOCAL))
+                    segment_evidence=evidence, index_check=check,
+                    temporary_local_sha256=sha(LOCAL), continuation_authorized=False)
+        watch.check()
         verified = True
     except BaseException as exc:
         watch.safe_log("recovery_failed", error=repr(exc))
@@ -564,9 +667,15 @@ def main() -> None:
                 raise
     watch.check()
     p.require(verified, "Recovery not verified")
-    journal.add("recovery_complete", container_stopped=True,
-                temporary_config_retained=True, migration_complete=False)
-    p.say("SOURCE_TYPE RECOVERY: PASS; QDRANT STOPPED")
+    journal.add("recovery_observation_complete" if counter_anomaly else "recovery_complete",
+                container_stopped=True, temporary_config_retained=True,
+                migration_complete=False, continuation_authorized=False,
+                counter_anomaly=counter_anomaly)
+    if counter_anomaly:
+        p.say("SOURCE_TYPE RECOVERY OBSERVED; COUNTER ANOMALY; QDRANT STOPPED")
+        p.say("Exact counts, samples and segment schemas passed; full index certification withheld.")
+    else:
+        p.say("SOURCE_TYPE RECOVERY: PASS; QDRANT STOPPED")
     p.say("Temporary local.yaml retained. No source_id or INT8 changes. Separate continuation required.")
 
 

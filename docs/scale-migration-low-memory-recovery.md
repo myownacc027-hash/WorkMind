@@ -50,5 +50,13 @@ The smoke now explicitly pauses its own optimizer, records the initial state,
 performs an ordinary restart as a control, then a low-memory restart. It
 compares the complete API configuration and the persisted collection config.json
 at each stage. Exact total/filtered counts and both synthetic points are verified
-independently of the approximate GET collection points_count. Full index coverage
-remains mandatory; production validators and resource guards are unchanged.
+independently of the approximate GET collection points_count. The two-point synthetic control permits the observed 2 -> 4 counter anomaly
+only after ordinary and low-memory restarts, provided their counters match,
+segment schemas exist, exact totals and filter counts and filtered IDs match,
+and persisted config, vectors and payloads are unchanged.
+The live observation path additionally checks exact totals and counts per
+source type, the complement count, sample consistency with PostgreSQL, and
+GET /telemetry?details_level=4 segment-local index schemas and counters.
+An aggregate overcount is recorded as recovery_observation_complete, never
+as certified index recovery; further mutation remains unauthorized. Existing
+migration validators and resource guards retain their strict defaults.

@@ -114,7 +114,8 @@ def pg_query(sql: str, timeout: int = 120) -> str:
 
 
 def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
-              *, paused_baseline: dict | None = None) -> dict:
+              *, paused_baseline: dict | None = None,
+              observe_counter_overcount: bool = False) -> dict:
     p.require(vhdx.is_file() and vhdx.suffix.lower() == ".vhdx",
               "Exact Docker VHDX file required")
     p.require(vhdx.drive.upper() != root.drive.upper(), "Expected distinct data drive")
@@ -137,7 +138,11 @@ def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
               "Unexpected live collection inventory")
     info = live_read("/collections/" + p.COLLECTION)
     if paused_baseline is None:
+        p.require(not observe_counter_overcount, "Counter observation requires a paused baseline")
         m.verify_baseline(info, expected)
+    elif observe_counter_overcount:
+        m.verify_paused_source_type(info, expected, paused_baseline,
+                                    observe_counter_overcount=True)
     else:
         m.verify_paused_source_type(info, expected, paused_baseline)
     progress = live_read("/collections/" + p.COLLECTION + "/optimizations")
