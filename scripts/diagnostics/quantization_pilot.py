@@ -86,6 +86,15 @@ def http(url: str, method: str = "GET", body: Any = None,
 
 def qdrant(base: str, path: str, method: str = "GET",
            body: Any = None, *, timeout: int = 45) -> Any:
+    if base == SOURCE:
+        require((method, path) in {
+            ("GET", "/collections/" + COLLECTION),
+            ("POST", "/collections/" + COLLECTION + "/points/scroll"),
+        }, "Production mutation blocked")
+    else:
+        require(base.startswith("http://127.0.0.1:")
+                and path.startswith("/collections/" + TEST_COLLECTION),
+                "Unexpected test endpoint")
     reply = http(base + path, method, body, timeout=timeout)
     require(reply.get("status") == "ok", "Qdrant returned unsuccessful status")
     return reply["result"]
@@ -199,6 +208,7 @@ def isolated(image: str):
             "--tmpfs", "/qdrant/snapshots:rw,size=16m",
             "--tmpfs", "/tmp:rw,size=32m",
             "-e", "QDRANT__TELEMETRY_DISABLED=true",
+            "-e", "QDRANT_INIT_FILE_PATH=/tmp/.qdrant-initialized",
             "--publish", "127.0.0.1::6333", image,
         )
         port = docker("port", name, "6333/tcp")
@@ -210,6 +220,14 @@ def isolated(image: str):
         inspect = json.loads(docker("inspect", name))[0]
         require(all(m["Type"] == "tmpfs" for m in inspect["Mounts"]),
                 "Unexpected persistent mount in test container")
+        require(set(inspect["HostConfig"]["Tmpfs"]) == {
+            "/qdrant/storage", "/qdrant/snapshots", "/tmp",
+        }, "Missing bounded tmpfs mount")
+        require(inspect["HostConfig"]["ReadonlyRootfs"],
+                "Test root filesystem is writable")
+        require(inspect["HostConfig"]["Memory"] == 1536 * 1024**2
+                and inspect["HostConfig"]["MemorySwap"] == 1536 * 1024**2,
+                "Unexpected test memory limit")
         for _ in range(60):
             try:
                 # /readyz is plain text.
@@ -234,7 +252,7 @@ def isolated(image: str):
                     "Test ownership mismatch; no cleanup performed")
             docker("rm", "-f", obj["Id"])
             say("TEST CONTAINER REMOVED")
-        elif "No such" not in result.stderr:
+        elif "no such" not in result.stderr.lower():
             raise RuntimeError("Cannot verify temporary container cleanup")
 
 
@@ -463,6 +481,7 @@ def main() -> None:
             "Disjoint UUID windows, not guaranteed random sampling.",
             "RAM-backed isolated sample; not a full-scale disk IO benchmark.",
             "Recall against exact search on the same sample, not business relevance.",
+            "Both sample graphs have payload indexes; this does not isolate the effect of those indexes.",
             "Reduced indexing/full-scan thresholds ensure sample ANN construction.",
             "No production payload text or production settings changed.",
         ],
