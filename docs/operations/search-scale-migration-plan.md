@@ -122,3 +122,52 @@ The production write controller, durable journal, independent monitoring
 and safe stop/reconcile integration are not yet implemented. No live apply
 is available from this stage. A successful rehearsal is not a full-scale
 migration or search acceptance.
+
+
+## Stage: guarded live migration controller
+
+The synthetic rehearsal passed 23 tests and all API operations on Qdrant
+1.18.0. The final checkpoint metadata, live database/CAS counts and exact
+Qdrant count were consistent. The live collection was unchanged. The
+collection memory endpoint shows ~39.79 GiB expected warm cache before
+migration; the synthetic converted collection reports zero expected cache
+for original vectors and nonzero resident INT8 memory.
+
+The branch now contains `scale_migration_apply.py`,
+`run_scale_migration_apply.ps1` and `test_scale_migration_apply.py`.
+The controller is read-only unless --apply is given AND the owner enters
+the exact confirmation MIGRATE workmind_chunks. The staged launcher runs
+all three test modules, requires the existing idle writer/scheduler
+guards, and passes explicit source checkpoint, VHDX and rehearsal report
+paths. It checks report/config/checkpoint consistency again before apply.
+
+Only the rehearsed PATCH bodies and the two keyword index PUT requests
+are permitted. A durable, exclusive-create JSONL journal records intent
+before each write, acknowledgement, read-after-write verification and
+optimizer/resource observations. Ambiguous writes are never retried.
+A separate watchdog thread samples host and guest RAM, C/D free space,
+VHDX growth and exact container identity during long API operations.
+Warnings alone do not stop the job; critical thresholds or repeated loss
+of resource monitoring stop the identified Qdrant container gracefully.
+The operator can request stop by creating
+`search-scale-live-migration.stop` in the journal directory. This is a
+stop, NOT a rollback; do not restart/reapply automatically. An existing
+`search-scale-live-migration.jsonl` blocks a second application.
+Do not close the process/window during migration: the watchdog is
+independent of the request thread but is NOT a separate resilient service
+and cannot survive process kill, reboot or power loss. Disk thresholds are
+not hard quotas; even graceful stop may take time or fail.
+
+Completion checks green/idle optimizer status over three samples,
+target config, both complete indexes, near-complete INT8 resident bytes,
+at most 1% remaining original-vector expected cache, exact count, and
+WorkMind index check with 500 points. The byte thresholds are operational
+coverage proxies, not per-point quantization proof. Keep all existing
+backups. Search latency, quality and metadata filters must be accepted
+separately before production GO; the existing search client has not yet
+been changed to explicitly request rescore/oversampling. A new recovery
+point remains required after acceptance, before subsequent cleanup.
+
+New controller unit tests have not yet been executed. The synthetic API
+rehearsal passed, but the live controller and watchdog are not yet proven
+in a full-scale operation. No live migration has been initiated remotely.
