@@ -115,3 +115,46 @@ def test_aggregate_reports_worst_query():
     assert result["median_ms"] == 5.0
     assert result["p95_ms"] == 9.0
     assert result["id_recall@10"] == {"mean": 0.9, "min": 0.8}
+
+
+def test_refinement_query_set():
+    assert len(pilot.REFINE_QUERIES) == 20
+    assert len({q[0] for q in pilot.REFINE_QUERIES}) == 20
+    assert pilot.REFINE_QUERIES[:10] == pilot.QUERIES
+
+
+def test_ignore_quantization_reference(monkeypatch):
+    requests = []
+
+    def fake(base, path, method, body, **kwargs):
+        requests.append(body)
+        return {"points": [{"id": "p1", "score": 1.0}]}
+
+    monkeypatch.setattr(pilot, "qdrant", fake)
+    pilot.search("http://127.0.0.1:12345", unit_vector(), "all",
+                 limit=1, ef=128, exact=True, ignore_quantization=True)
+    assert requests[0]["params"]["exact"] is True
+    assert requests[0]["params"]["quantization"] == {"ignore": True}
+    pilot.search("http://127.0.0.1:12345", unit_vector(), "all",
+                 limit=1, ef=1024, rescore=True, oversampling=4.0)
+    assert requests[1]["params"]["quantization"]["oversampling"] == 4.0
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        pilot.search("http://127.0.0.1:12345", unit_vector(), "all",
+                     limit=1, ef=128, ignore_quantization=True, rescore=True)
+    with pytest.raises(RuntimeError, match="Invalid oversampling"):
+        pilot.search("http://127.0.0.1:12345", unit_vector(), "all",
+                     limit=1, ef=128, rescore=True, oversampling=4.01)
+    assert len(requests) == 2
+
+
+def test_gate_requires_both_mean_and_minimum_at_both_depths():
+    summary = {
+        "tie_aware_recall@10": {"mean": 0.95, "min": 0.90},
+        "tie_aware_recall@30": {"mean": 0.95, "min": 0.90},
+    }
+    assert pilot.quality_gate(summary)
+    for k in (10, 30):
+        for metric, fail in (("mean", 0.9499), ("min", 0.8999)):
+            candidate = {key: value.copy() for key, value in summary.items()}
+            candidate[f"tie_aware_recall@{k}"][metric] = fail
+            assert not pilot.quality_gate(candidate)
