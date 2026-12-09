@@ -5,6 +5,7 @@ these exact request bodies against a small isolated Qdrant instance.
 """
 from __future__ import annotations
 
+import copy
 import math
 
 REQUIRED_FIELDS = ("source_type", "source_id")
@@ -68,6 +69,22 @@ def verify_baseline(info: dict, expected: int) -> None:
             "Unexpected baseline HNSW")
     require(not info["payload_schema"], "Expected baseline without payload indexes")
 
+
+def verify_paused_source_type(info: dict, expected: int, original_config: dict) -> None:
+    """Only the previously verified pause and first index may have changed."""
+    paused_config = copy.deepcopy(original_config)
+    paused_config["optimizer_config"]["max_optimization_threads"] = 0
+    require(info["config"] == paused_config, "Unexpected config after interrupted first index")
+    require(info["status"] in {"green", "yellow", "grey"} and info["optimizer_status"] == "ok",
+            "Collection unhealthy after interrupted first index")
+    require(info["points_count"] == expected, "Point count changed after interruption")
+    schema = info["payload_schema"]
+    require(set(schema) <= {"source_type"}, "Unexpected payload indexes after interruption")
+    if "source_type" in schema:
+        field = schema["source_type"]
+        require(field["data_type"] == "keyword", "Unexpected source_type index type")
+        require(type(field["points"]) is int and 0 <= field["points"] <= expected,
+                "Invalid source_type index coverage")
 
 def verify_indexes(info: dict, expected: int, fields=REQUIRED_FIELDS) -> None:
     schema = info["payload_schema"]
