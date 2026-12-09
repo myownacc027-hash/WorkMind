@@ -233,7 +233,7 @@ def require_idle() -> None:
 
 
 def write_operation(watch: Watchdog, event: str, method: str, path: str,
-                    body: dict) -> None:
+                    body: dict, *, disk_index: bool = False) -> None:
     # Strict allowlist, including body shape. No generic mutation endpoint.
     allowed = (
         method == "PATCH" and path == COLLECTION_PATH
@@ -242,6 +242,12 @@ def write_operation(watch: Watchdog, event: str, method: str, path: str,
         method == "PUT" and path == COLLECTION_PATH + "/index?wait=true"
         and body in [m.payload_index(field) for field in m.REQUIRED_FIELDS]
     )
+    if disk_index:
+        # The new entrypoint authorizes exactly one new disk-backed index.
+        # It cannot use the legacy RAM target or trigger quantization.
+        allowed = (event == "index_source_id" and method == "PUT"
+                   and path == COLLECTION_PATH + "/index?wait=true"
+                   and body == m.payload_index("source_id", disk_profile=True))
     p.require(allowed, "Unexpected migration mutation blocked")
     watch.check()
     watch.journal.add("operation_intent", operation=event, method=method,

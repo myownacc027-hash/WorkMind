@@ -89,15 +89,9 @@ def validate_success(raw: bytes, *, expected: int, identity: str, hashes: dict,
             "segments": len(segments), "config_inventory": config_inventory}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("project-root", "vhdx", "checkpoint", "report", "rehearsal-report"):
-        parser.add_argument("--" + key, required=True, type=Path)
-    parser.add_argument("--expected-points", required=True, type=int)
-    parser.add_argument("--recovery-sha256", required=True)
-    args = parser.parse_args()
+def load_context(args):
     directory = args.report.parent
-    p.require(directory.is_dir() and not args.report.exists(), "Invalid report destination")
+    p.require(directory.is_dir(), "Invalid report directory")
     original, second, third, fourth = [directory / name for name in
         (a.JOURNAL_NAME, prev.RESUME_JOURNAL, lm.JOURNAL, bounded.JOURNAL)]
     stop_file = directory / "search-scale-live-migration.stop"
@@ -150,6 +144,18 @@ def main() -> None:
                   and mem["MemAvailable"] >= 2*a.GIB, "Insufficient isolated rehearsal headroom")
         return {"host": host, "guest_memory": mem}
 
+    return start, baseline, success, verify_stopped
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("project-root", "vhdx", "checkpoint", "report", "rehearsal-report"):
+        parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--expected-points", required=True, type=int)
+    parser.add_argument("--recovery-sha256", required=True)
+    args = parser.parse_args()
+    p.require(not args.report.exists(), "Report already exists")
+    start, baseline, success, verify_stopped = load_context(args)
     before = verify_stopped()
     p.say("FOUR JOURNALS AND STOPPED COLLECTION: PASS")
     trial = r.rehearsal(disk_profile=True)

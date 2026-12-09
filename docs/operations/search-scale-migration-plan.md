@@ -234,3 +234,25 @@ placement proxies. It does NOT start live Qdrant, mutate the live collection,
 or authorize production apply. The test container is tmpfs-backed and RAM-bounded;
 results are not an SSD or full-scale latency measurement. A new continuation
 controller and independent full-size search acceptance remain necessary.
+
+## Separate source_id disk index maintenance stage
+
+The disk-profile rehearsal passed 154 tests, the isolated 12,000-point
+migration, both payload indexes and MatchAny. The recorded memory endpoint
+showed 4,656,339 disk bytes for INT8 and zero resident/warm-cache bytes.
+The new stage uses the existing four journal and checkpoint checks plus
+the exact successful disk report. It starts only the original container,
+with WSL12 and the existing verified local.yaml. A new exclusive journal
+search-scale-live-migration-disk-source-id.jsonl prevents blind retry.
+
+Before live mutation, require the recovered source_type index, exact
+point counts, PostgreSQL consistency, unchanged original collection config
+with optimization paused, and segment evidence. The opt-in write allowlist
+permits only the disk-backed source_id PUT. Verify both index schemas,
+segment counters, exact totals and source-type counts, the existing
+500-point consistency check, missing source_id count and up to six
+canonical source IDs per type with individual exact and MatchAny counts.
+Stop the original container gracefully and retain configuration on success
+or failure. A counter anomaly remains NO-GO for certification. No target
+PATCH, optimizer activation, quantization, or source_type replay. The
+subsequent stage is separate and not authorized by this report.

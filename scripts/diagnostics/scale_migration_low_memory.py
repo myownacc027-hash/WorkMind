@@ -272,13 +272,17 @@ def persisted_smoke_config(identity: str) -> dict:
 
 
 def segment_index_evidence(telemetry: dict, collection: str, expected: int,
-                           segments_count: int, aggregate: int) -> dict:
+                           segments_count: int, aggregate: int, *,
+                           field_name: str = "source_type",
+                           allowed_fields: tuple[str, ...] = ("source_type",)) -> dict:
     """Check segment-local schemas, not just the union of collection schemas.
 
     Segment/collection counters are diagnostic after restart, not proof
     of physical coverage. Missing or wrong schemas are structural failures.
     Every numerical discrepancy is retained and prevents live certification.
     """
+    p.require(field_name in allowed_fields and set(allowed_fields) <= set(m.REQUIRED_FIELDS),
+              "Unexpected telemetry index field")
     collections = telemetry["collections"]["collections"]
     p.require(len(collections) == 1 and collections[0]["id"] == collection,
               "Unexpected telemetry collection inventory")
@@ -298,13 +302,13 @@ def segment_index_evidence(telemetry: dict, collection: str, expected: int,
         points = info["num_points"]
         p.require(type(points) is int and points >= 0, "Invalid segment point count")
         schema = info["index_schema"]
-        p.require(set(schema) <= {"source_type"}, "Unexpected segment payload index")
-        field = schema.get("source_type")
+        p.require(set(schema) <= set(allowed_fields), "Unexpected segment payload index")
+        field = schema.get(field_name)
         if field is None:
-            p.require(points == 0, "Nonempty segment missing source_type index")
+            p.require(points == 0, f"Nonempty segment missing {field_name} index")
             indexed = 0
         else:
-            p.require(field["data_type"] == "keyword", "Wrong segment source_type index type")
+            p.require(field["data_type"] == "keyword", f"Wrong segment {field_name} index type")
             indexed = field["points"]
             p.require(type(indexed) is int and indexed >= 0,
                       "Invalid segment index counter")
