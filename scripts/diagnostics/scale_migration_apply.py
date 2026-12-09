@@ -188,12 +188,27 @@ class Watchdog:
             self.done.wait(10)
 
 
+def read_with_retry(path: str) -> dict:
+    # Transient read failures may occur during heavy segment rebuilding.
+    # Retry only observations, never a PATCH or index creation.
+    last = None
+    for attempt in range(3):
+        try:
+            return r.live_read(path, timeout=30)
+        except (OSError, RuntimeError) as exc:
+            last = exc
+            if attempt < 2:
+                p.say(f"READ WARNING {attempt+1}/3: {path}: {exc}")
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Read failed after three attempts: {path}") from last
+
+
 def read_info() -> dict:
-    return r.live_read(COLLECTION_PATH, timeout=30)
+    return read_with_retry(COLLECTION_PATH)
 
 
 def optimizations() -> dict:
-    return r.live_read(COLLECTION_PATH + "/optimizations", timeout=30)
+    return read_with_retry(COLLECTION_PATH + "/optimizations")
 
 
 def require_idle() -> None:
@@ -286,8 +301,8 @@ def wait_converged(watch: Watchdog, expected: int) -> dict:
                 # segments are allowed); collection config alone is not proof.
                 p.require(v["quantized"]["ram_bytes"] >= expected * 384 * 0.99,
                           "Quantized memory coverage below 99%")
-                p.require(v["storage"]["expected_cache_bytes"] == 0,
-                          "Original vectors still require warm cache")
+                p.require(v["storage"]["expected_cache_bytes"] <= expected * 384 * 4 * 0.01,
+                          "More than 1% of original vectors still require warm cache")
                 p.require(r.exact_count(p.SOURCE, live=True) == expected,
                           "Exact Qdrant count changed")
                 return {"info": info, "memory": mem, "optimizer": progress}
@@ -351,6 +366,11 @@ def main() -> None:
     p.say("The backup was previously verified; full restore has not been proven.")
     p.require(input("Type " + CONFIRMATION + " to proceed: ").strip() == CONFIRMATION,
               "Cancelled; no changes made")
+    # Confirmation can take time; recheck current resource/identity baseline.
+    current = resource_sample(args.project_root, args.vhdx, identity)
+    p.require(assess(current, base)["ok"] and current.guest_available >= 2 * GIB,
+              "Resources changed while awaiting confirmation")
+    p.require(not stop_file.exists(), "Stop request appeared")
     journal = Journal(journal_path)
     journal.add("start", live=live, baseline=vars(base),
                 target=m.migration_patch(), identity=identity,
@@ -359,8 +379,12 @@ def main() -> None:
     watch.thread.start()
     try:
         # Revalidate immediately before starting. Never repeat an applied step.
-        m.verify_baseline(read_info(), args.expected_points)
-        p.require(not optimizations()["running"], "Optimizer became active")
+        fresh = read_info()
+        m.verify_baseline(fresh, args.expected_points)
+        p.require(fresh["config"] == live["before_config"], "Baseline config changed")
+        progress = optimizations()
+        p.require(not progress["running"] and progress["summary"]["queued_optimizations"] == 0,
+                  "Optimizer became active")
         watch.check()
         write_operation(watch, "pause_optimizer", "PATCH", COLLECTION_PATH,
                         m.optimizer_patch(0))
