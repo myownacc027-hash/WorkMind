@@ -99,3 +99,29 @@ def test_backup_file_checks_size_and_path(tmp_path):
         r.checked_file(tmp_path, "../dump", 5, "a" * 64)
     with pytest.raises(RuntimeError, match="SHA256"):
         r.checked_file(tmp_path, "dump", 5, "")
+
+
+def test_resource_guard_warns_then_stops():
+    from dataclasses import replace
+    from scripts.diagnostics.scale_migration_guards import GIB, ResourceSample, assess
+    base = ResourceSample(
+        system_free=35*GIB, data_free=298*GIB, vhdx_bytes=120*GIB,
+        host_available=8*GIB, guest_available=5*GIB, swap_free=3*GIB,
+    )
+    assert assess(base, base)["ok"]
+    warned = replace(base, vhdx_bytes=160*GIB)
+    assert assess(warned, base)["ok"]
+    assert assess(warned, base)["warnings"]
+    for bad in (
+        replace(base, system_free=19*GIB),
+        replace(base, data_free=199*GIB),
+        replace(base, vhdx_bytes=180*GIB),
+        replace(base, host_available=2*GIB),
+        replace(base, container_running=False),
+        replace(base, oom_killed=True),
+        replace(base, restart_count=1),
+    ):
+        assert not assess(bad, base)["ok"]
+    pressure = replace(base, guest_available=GIB//2)
+    assert assess(pressure, base, consecutive_guest_low=2)["ok"]
+    assert not assess(pressure, base, consecutive_guest_low=3)["ok"]
