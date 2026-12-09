@@ -171,3 +171,35 @@ point remains required after acceptance, before subsequent cleanup.
 New controller unit tests have not yet been executed. The synthetic API
 rehearsal passed, but the live controller and watchdog are not yet proven
 in a full-scale operation. No live migration has been initiated remotely.
+
+
+## Recovery from first-index response wait timeout
+
+The original controller stopped after the source_type PUT returned HTTP 200
+at 60.028178 seconds, while all observed resource guards remained healthy.
+The exact response body was not retained, so wait_timeout is strongly
+suggested but not proven. The original journal proves only optimizer pause
+and one source_type index intent. Qdrant exited 143 on SIGTERM, OOMKilled
+false. No source_id or quantization request was sent.
+
+The controller now journals actual responses before validation, accepts
+completed/acknowledged/wait_timeout only as known response statuses, and
+polls exact keyword-index coverage before the next write. It never blindly
+reissues an index write. Unexpected responses still fail closed.
+
+The specific recovery entrypoint is
+`run_scale_migration_resume.ps1`. It validates the exact original failure
+journal, checkpoint and original container identity, then requires
+`RESUME workmind_chunks`. It restarts only that exited Qdrant container,
+under the original disk budget and continuous watchdog. It verifies
+original configuration with optimizer paused, checks the existing
+source_type index until fully covered, independently checks exact filtered
+counts against PostgreSQL, and revalidates the checkpoint and counts.
+Only then may it create source_id and execute the existing remaining
+migration stages. It never issues another source_type PUT. If the index
+does not converge, the two-hour bounded verification stops; do not
+automatically recreate it or replay this recovery. The original journal is
+kept intact and hashed; the continuation has a separate exclusive journal
+`search-scale-live-migration-resume-source-type.jsonl`. This is a narrow
+recovery path, not a general restart/resume implementation. The new
+tests and full-scale recovery have not yet been executed.
