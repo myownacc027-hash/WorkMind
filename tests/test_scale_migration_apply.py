@@ -123,3 +123,66 @@ def test_identity_mismatch_never_stops_other_container(monkeypatch, tmp_path):
     watch.halt("identity changed")
     stop.assert_not_called()
     assert not watch.stop_confirmed
+
+
+@pytest.mark.parametrize("status", ["completed", "acknowledged", "wait_timeout"])
+def test_known_index_responses_are_journaled_not_treated_as_failure(monkeypatch, tmp_path, status):
+    journal = a.Journal(tmp_path / "migration.jsonl")
+    watch = SimpleNamespace(check=Mock(), journal=journal, started_mutation=Mock())
+    request = Mock(return_value={"status": "ok", "result": {
+        "status": status, "operation_id": 123,
+    }})
+    monkeypatch.setattr(a.p, "http", request)
+    a.write_operation(watch, "index_source_type", "PUT",
+                      a.COLLECTION_PATH + "/index?wait=true",
+                      m.payload_index("source_type"))
+    request.assert_called_once()
+    events = [json.loads(row) for row in journal.path.read_text().splitlines()]
+    assert [row["event"] for row in events] == ["operation_intent", "operation_response"]
+    assert events[-1]["result"]["status"] == status
+
+
+def test_unknown_index_reply_is_preserved_before_failure(monkeypatch, tmp_path):
+    journal = a.Journal(tmp_path / "migration.jsonl")
+    watch = SimpleNamespace(check=Mock(), journal=journal, started_mutation=Mock())
+    monkeypatch.setattr(a.p, "http", Mock(return_value={
+        "status": "ok", "result": {"status": "clock_rejected"},
+    }))
+    with pytest.raises(RuntimeError, match="Unexpected index operation status"):
+        a.write_operation(watch, "index_source_type", "PUT",
+                          a.COLLECTION_PATH + "/index?wait=true",
+                          m.payload_index("source_type"))
+    assert json.loads(journal.path.read_text().splitlines()[-1])["result"]["status"] == "clock_rejected"
+
+
+def test_index_verification_waits_for_exact_point_coverage(monkeypatch, tmp_path):
+    journal = a.Journal(tmp_path / "migration.jsonl")
+    watch = SimpleNamespace(check=Mock(), journal=journal,
+                            stopped=SimpleNamespace(wait=Mock(return_value=False)))
+    def info(points):
+        return {
+            "status": "green", "optimizer_status": "ok", "points_count": 100,
+            "config": {"optimizer_config": {"max_optimization_threads": 0}},
+            "payload_schema": {} if points is None else {
+                "source_type": {"data_type": "keyword", "points": points},
+            },
+        }
+    monkeypatch.setattr(a, "read_info", Mock(side_effect=[info(None), info(99), info(100)]))
+    monkeypatch.setattr(a, "optimizations", Mock(return_value={"running": []}))
+    monkeypatch.setattr(a.p, "http", Mock(side_effect=AssertionError("unexpected write")))
+    a.wait_index_verified(watch, "source_type", 100)
+    assert a.read_info.call_count == 3
+    assert a.p.http.call_count == 0
+    assert watch.stopped.wait.call_count == 2
+
+
+def test_index_verification_rejects_wrong_schema(monkeypatch, tmp_path):
+    watch = SimpleNamespace(check=Mock(), journal=a.Journal(tmp_path / "journal.jsonl"))
+    monkeypatch.setattr(a, "read_info", Mock(return_value={
+        "status": "green", "optimizer_status": "ok", "points_count": 100,
+        "config": {"optimizer_config": {"max_optimization_threads": 0}},
+        "payload_schema": {"source_type": {"data_type": "text", "points": 100}},
+    }))
+    monkeypatch.setattr(a, "optimizations", Mock(return_value={"running": []}))
+    with pytest.raises(RuntimeError, match="Wrong index type"):
+        a.wait_index_verified(watch, "source_type", 100)
