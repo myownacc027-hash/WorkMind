@@ -256,3 +256,28 @@ Stop the original container gracefully and retain configuration on success
 or failure. A counter anomaly remains NO-GO for certification. No target
 PATCH, optimizer activation, quantization, or source_type replay. The
 subsequent stage is separate and not authorized by this report.
+
+## Disk Float32/INT8 maintenance after both indexes
+
+The source_id stage completed with both keyword indexes covering 26,608,884
+points across 21 segments, a 500-point sample consistency check and exact
+counts for twelve source IDs. Disk source_id storage was 1,657,289,295
+bytes and reported heap RAM 6,986,418 bytes. All original resource limits
+passed. Keep the 12 GiB WSL profile and local.yaml for this maintenance.
+
+The new exclusive quantization journal binds the fifth journal SHA256,
+all previous journals, the successful disk rehearsal, checkpoint and
+same stopped container lifecycle. The controller allows only the exact
+disk target PATCH and single optimizer activation PATCH. It verifies
+both existing indexes before any write, preserves all unspecified config
+fields, and checks convergence for three consecutive idle polls. Disk
+INT8 coverage proxy >=99%, indexed vectors >=99%, exact total, both segment
+schemas/counters, exact source counts and MatchAny, 500-point PostgreSQL
+sample and 32 original Float32 anchor vectors must pass. No automatic retry,
+rollback, deletion, index creation or re-embedding. The existing independent
+resource watchdog remains active; the deadline is 72 hours, not an ETA.
+
+Even after a successful stage, search acceptance, a guarded normal startup
+without temporary low-memory overrides, and a new verified checkpoint
+remain separate. Do not treat memory byte proxies as full per-point proof,
+nor the isolated tmpfs rehearsal as SSD latency evidence.

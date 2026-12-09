@@ -233,7 +233,8 @@ def require_idle() -> None:
 
 
 def write_operation(watch: Watchdog, event: str, method: str, path: str,
-                    body: dict, *, disk_index: bool = False) -> None:
+                    body: dict, *, disk_index: bool = False,
+                    disk_quantization: bool = False) -> None:
     # Strict allowlist, including body shape. No generic mutation endpoint.
     allowed = (
         method == "PATCH" and path == COLLECTION_PATH
@@ -242,6 +243,12 @@ def write_operation(watch: Watchdog, event: str, method: str, path: str,
         method == "PUT" and path == COLLECTION_PATH + "/index?wait=true"
         and body in [m.payload_index(field) for field in m.REQUIRED_FIELDS]
     )
+    p.require(not (disk_index and disk_quantization), "Conflicting mutation profiles")
+    if disk_quantization:
+        allowed = method == "PATCH" and path == COLLECTION_PATH and (
+            (event == "target_configuration" and body == m.migration_patch(disk_profile=True))
+            or (event == "activate_single_optimizer" and body == m.optimizer_patch(1))
+        )
     if disk_index:
         # The new entrypoint authorizes exactly one new disk-backed index.
         # It cannot use the legacy RAM target or trigger quantization.
@@ -332,7 +339,10 @@ def checkpoint_report(report: Path, live: dict) -> dict:
     return data
 
 
-def wait_converged(watch: Watchdog, expected: int) -> dict:
+def wait_converged(watch: Watchdog, expected: int, *, disk_profile: bool = False,
+                   expected_config: dict | None = None) -> dict:
+    if disk_profile:
+        p.require(expected_config is not None, "Exact disk target config required")
     deadline = time.monotonic() + 72 * 3600
     consecutive = 0
     while time.monotonic() < deadline:
@@ -340,6 +350,8 @@ def wait_converged(watch: Watchdog, expected: int) -> dict:
         info = read_info()
         p.require(info["status"] != "red" and info["optimizer_status"] == "ok",
                   "Optimizer unhealthy")
+        if disk_profile:
+            p.require(info["config"] == expected_config, "Target configuration changed")
         progress = optimizations()
         p.require(len(progress["running"]) <= 1, "Optimizer concurrency exceeded")
         queued = progress["summary"]["queued_optimizations"]
@@ -354,15 +366,22 @@ def wait_converged(watch: Watchdog, expected: int) -> dict:
         if info["status"] == "green" and not progress["running"] and queued == 0:
             consecutive += 1
             if consecutive >= 3:
-                m.verify_target(info, expected, jobs=1)
+                m.verify_target(info, expected, jobs=1, disk_profile=disk_profile)
                 mem = r.live_read(COLLECTION_PATH + "/memory", timeout=60)
-                v = next(item for item in mem["vectors"] if item["name"] == "")
-                # Near-complete scalar coverage (small unindexed appendable
-                # segments are allowed); collection config alone is not proof.
-                p.require(v["quantized"]["ram_bytes"] >= expected * 384 * 0.99,
-                          "Quantized memory coverage below 99%")
-                p.require(v["storage"]["expected_cache_bytes"] <= expected * 384 * 4 * 0.01,
-                          "More than 1% of original vectors still require warm cache")
+                if disk_profile:
+                    p.require(info["points_count"] == expected and
+                              info["indexed_vectors_count"] * 100 >= expected * 99,
+                              "Point count or HNSW coverage below target")
+                    evidence = m.verify_disk_quantization(mem, expected)
+                    watch.journal.add("disk_storage_verified", evidence=evidence)
+                else:
+                    v = next(item for item in mem["vectors"] if item["name"] == "")
+                    # Near-complete scalar coverage (small unindexed appendable
+                    # segments are allowed); collection config alone is not proof.
+                    p.require(v["quantized"]["ram_bytes"] >= expected * 384 * 0.99,
+                              "Quantized memory coverage below 99%")
+                    p.require(v["storage"]["expected_cache_bytes"] <= expected * 384 * 4 * 0.01,
+                              "More than 1% of original vectors still require warm cache")
                 p.require(r.exact_count(p.SOURCE, live=True) == expected,
                           "Exact Qdrant count changed")
                 return {"info": info, "memory": mem, "optimizer": progress}

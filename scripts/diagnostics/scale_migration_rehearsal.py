@@ -118,7 +118,8 @@ def pg_query(sql: str, timeout: int = 120) -> str:
 def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
               *, paused_baseline: dict | None = None,
               observe_counter_overcount: bool = False,
-              bounded_recovery: bool = False) -> dict:
+              bounded_recovery: bool = False,
+              both_disk_indexes: bool = False) -> dict:
     p.require(vhdx.is_file() and vhdx.suffix.lower() == ".vhdx",
               "Exact Docker VHDX file required")
     p.require(vhdx.drive.upper() != root.drive.upper(), "Expected distinct data drive")
@@ -146,7 +147,16 @@ def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
     p.require([c["name"] for c in collections] == [p.COLLECTION],
               "Unexpected live collection inventory")
     info = live_read("/collections/" + p.COLLECTION)
-    if paused_baseline is None:
+    if both_disk_indexes:
+        p.require(bounded_recovery and paused_baseline is not None and observe_counter_overcount,
+                  "Both-index preflight requires bounded paused recovery")
+        p.require(set(info["payload_schema"]) == set(m.REQUIRED_FIELDS),
+                  "Unexpected index inventory")
+        projected = {**info, "payload_schema": {
+            "source_type": info["payload_schema"]["source_type"]}}
+        m.verify_paused_source_type(projected, expected, paused_baseline)
+        m.verify_indexes(info, expected, disk_profile=True)
+    elif paused_baseline is None:
         p.require(not observe_counter_overcount, "Counter observation requires a paused baseline")
         m.verify_baseline(info, expected)
     elif observe_counter_overcount:

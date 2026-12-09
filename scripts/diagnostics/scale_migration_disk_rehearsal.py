@@ -122,14 +122,14 @@ def load_context(args):
               and args.vhdx.drive.upper() != args.project_root.drive.upper(),
               "Exact separate Docker VHDX required")
 
-    def verify_stopped() -> dict:
+    def verify_stopped(attempt: dict | None = None) -> dict:
         for path, digest in ((original, orig_sha), (second, resume_sha),
                              (third, previous["sha256"]), (fourth, success["sha256"])):
             p.require(lm.sha(path.read_bytes()) == digest, "Prior journal changed")
         p.require(not stop_file.exists(), "Operator stop requested")
         obj = a.inspect_container(identity)
         lm.validate_container(obj, identity, baseline.restart_count)
-        bounded.verify_stopped_attempt(obj["State"], success)
+        bounded.verify_stopped_attempt(obj["State"], success if attempt is None else attempt)
         bounded.verify_config_inventory(lm.config_inventory(identity), success)
         p.require(p.docker("ps", "--format", "{{.Names}}").splitlines() == ["workmind-postgres"],
                   "Expected only the existing PostgreSQL container running")
