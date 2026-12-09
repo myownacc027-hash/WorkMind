@@ -1,0 +1,92 @@
+# Large collection migration — proposed, not authorized for live execution
+
+## Evidence and candidate
+
+The 50k/20-query refinement passed with scalar INT8, quantile .99,
+always_ram=true, original Float32 on_disk=true, ef2048, limit250,
+rescore=true, oversampling=2. Retain the existing embedding model,
+vector dimension 384, cosine distance, HNSW m16/ef_construct100 and
+the two keyword payload indexes used in the pilot. Sample quality gate
+passed; full-scale latency and RAM sufficiency remain unproven.
+
+Large deployment read-only inventory: 26,608,884 points; 21 segments;
+collection 71.715 GiB; vector storage 38.069 GiB; payload storage 31.573 GiB;
+vector indexes 1.304 GiB; largest segment 3.731 GiB. Raw INT8 component
+adds approximately 9.516 GiB before overhead. The 15.35 GiB WSL memory
+cap is insufficient for a comfortable full-scale budget. Proposed initial
+WSL cap 20 GiB on a 31.47 GiB host, preserve the measured 4 GiB swap cap.
+This is a ceiling, not a reservation or guarantee of sufficient memory.
+Host RAM must be monitored too. Host free C 35.51 GiB, data drive
+298.4 GiB at inventory time. Both drives share one physical SSD.
+
+## Migration design (draft)
+
+1. Owner approves a maintenance window, idle all writers and scheduled jobs.
+   Keep the final verified checkpoint and its CAS dependency, as well as
+   older retained recovery points. Verify current backup paths, manifest,
+   recorded sizes/checksums and current exact source counts. No additional
+   full backup/duplicate collection automatically; if recovery point is stale
+   or invalid, stop. The existing restore test was partial, not a successful
+   full restore. Confirm that remaining recovery risk is acceptable before
+   live changes. Do not remove any backups.
+2. Raise WSL memory cap to 20 GiB, keep swap at 4 GiB, restart Docker/WSL
+   gracefully after ensuring no unrelated workloads. Do not overwrite
+   an existing .wslconfig. Verify actual limit, healthy services and
+   index consistency before proceeding.
+3. Check installed Qdrant 1.18.x request models and API behavior before
+   applying. Save current config, plan, exact counts, operation intent
+   and before measurements. Proposed sequence: pause background
+   optimization (max_optimization_threads=0, confirm supported and idle),
+   create the two required keyword indexes sequentially, then PATCH
+   unnamed vector on_disk=true, scalar INT8 settings, and optimizer
+   settings as one coherent target configuration; enable one optimizer
+   job only after guards pass. Keep HNSW m16, ef_construct100, on_disk=false,
+   default full_scan_threshold and indexing_threshold. Proposed cap
+   max_segment_size=2200000 KiB (vector size, not total payload-inclusive
+   segment size), default_segment_number=21, max_indexing_threads=4.
+   These are proposed resource-control values, not yet tested on the full
+   collection; the segment limit is a merge limit, not a hard disk quota.
+   Verify the exact version supports these values and semantics. Creating
+   indexes on existing points can consume substantial memory and time even
+   with optimizer paused; monitor during that step too. Quantization and
+   storage change trigger reconstruction; do not trigger separate unnecessary
+   HNSW rebuilds or recalculate embeddings.
+4. Implement guarded operation with persisted journal, preflight-only mode,
+   owner-confirmed apply, no blind retries after ambiguous HTTP results,
+   read-after-write config reconciliation, one active operation at a time,
+   continuous monitoring of host free disk, VHDX size, host available RAM,
+   WSL MemAvailable, swap, OOM/container status and optimizer state.
+   Proposed conservative thresholds: C free >=20 GiB, D free >=200 GiB,
+   VHDX growth warning 40 GiB, stop threshold 60 GiB from recorded baseline,
+   host available RAM >=3 GiB; sustained WSL memory pressure / OOM / unhealthy
+   optimizer triggers stop. Poll during every long request, not just between
+   operations. A threshold is NOT a hard filesystem quota: in-flight
+   allocations can exceed it. Prefer orderly pause at segment boundaries,
+   if not possible stop the exact Qdrant container gracefully and investigate.
+   No automatic restart/retry after a critical stop; do not assume resetting
+   config reverses a partial migration. No delete, reset, prune or manual
+   segment edits. Retain enough reserve for recovery.
+5. Completion gate: optimizer healthy/green, segment config convergence
+   (not merely collection config accepted), exact point count unchanged,
+   index-admin check with sample >=500, both payload indexes present,
+   benchmark representative warm/cold lexical/semantic/hybrid and metadata
+   filters. Compare source relevance and warnings; full-scale latency and
+   recall need independent validation. Record actual memory/IO/disk high-water.
+   Verify and retain a new post-maintenance recovery point before any
+   subsequent cleanup; backup/retention is separate (#8).
+6. Product work separately: automatically initialize required indexes only
+   for NEW collections before first write; existing collections need explicit
+   maintenance. Maintain compatibility with unquantized collections; explicit
+   rescore/oversampling only on compatible quantized collections. Avoid
+   degrading existing small deployments. Adaptive channel deadlines and
+   concurrent/bounded lexical fallback need tests and are not implemented
+   by this plan.
+
+## Limits
+
+20 GiB WSL, optimizer concurrency, and disk stop thresholds are proposed
+operational safeguards, not measured capacity guarantees. Original vectors,
+payload, index structures and existing CAS remain. Ext4 may reuse freed
+blocks while the host VHDX does not shrink automatically. No actual
+migration runner/apply step has been executed or approved. Implement and
+test guards and exact version API before touching the collection.
