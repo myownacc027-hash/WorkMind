@@ -43,3 +43,32 @@ safety have been reviewed.
 
 No implementation/deployment of production quantization, new payload indexes,
 query policy, or migration is authorized by this pilot. No production re-embedding.
+
+
+## Refinement after first sample
+
+The first sample run completed all 11 original tests, both isolated phases
+and cleanup. Float32 ef2048/limit250 passed the initial recall gate
+(mean/min at both depths .99/.90). INT8 ef256/limit90 with rescoring reached
+mean tie-aware recall .96/.9567 at k10/k30, but minimum .70/.7667; it did NOT
+pass the gate. Reducing ef also reduced Float32 recall. No production GO.
+
+Run the staged PowerShell runner with `-Refine`. It reuses the same bounded
+sample size and initial 10 queries, adds 10 previously untested generic
+queries, and evaluates deeper ef (256, 512, 1024, 2048), candidate limits
+90/250 and oversampling 2/4. It obtains exact original-vector reference
+results from the quantized test collection with quantization ignored,
+and verifies scores against independent original-vector cosine calculation.
+The ANN control ignores quantization while traversing the same graph.
+The alternate scalar quantile 1.0 is tested only if no INT8 variant at .99
+passes the sample gate. These are sample-only comparisons, not business
+relevance or full-scale I/O acceptance.
+
+```powershell
+.\scripts\diagnostics\run_quantization_pilot.ps1 -ProjectRoot <installed-root> -ReportDirectory <existing-log-directory> -ExpectedPoints 26608884 -Refine
+```
+
+The runner uses the installed Python environment without updating the checkout,
+checks the history/attachment runner mutex, known writer processes, enabled
+WorkMind scheduled tasks and residual pilot containers. Do not start new
+ingestion during the experiment. No production collection changes.
