@@ -1,0 +1,453 @@
+"""Recover the interrupted first payload index using bounded Qdrant startup.
+
+No collection mutation requests. Never reissue source_type, create source_id,
+or apply INT8 here. Successful recovery ends with the original container stopped.
+The temporary local.yaml remains until a separately guarded migration/normal boot.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from scripts.diagnostics import scale_migration_apply as a
+from scripts.diagnostics import scale_migration_config as m
+from scripts.diagnostics import scale_migration_rehearsal as r
+from scripts.diagnostics import scale_migration_resume as prev
+
+p = a.p
+GIB = a.GIB
+JOURNAL = "search-scale-live-migration-low-memory-recovery.jsonl"
+CONFIRMATION = "RECOVER workmind_chunks"
+LOCAL = b"storage:\n  low_memory_mode: no_populate\n  performance:\n    max_concurrent_segment_loads: 1\n"
+
+
+def sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_resume_journal(path: Path, start: dict, original_sha: str,
+                        original: Path, expected: int) -> str:
+    raw = path.read_bytes()
+    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    normal = [row for row in rows if row["event"] != "resources"]
+    p.require([row["event"] for row in normal] == [
+        "resume_start", "restart_intent", "restart_response", "resume_failed",
+        "stop_requested", "container_stop_result",
+    ], "Unexpected second journal sequence; manual reconciliation required")
+    begin, intent, _, fail, stop, stopped = normal
+    p.require(begin["original_sha256"] == original_sha
+              and Path(begin["original_journal"]).resolve() == original.resolve()
+              and begin["original_identity"] == start["identity"] == intent["identity"]
+              and begin["baseline"] == start["baseline"]
+              and begin["expected"] == expected == start["live"]["points"],
+              "Second journal not bound to original operation")
+    p.require(fail["error"] == "RuntimeError('Watchdog stopped migration')"
+              and stop["reason"] == "host_available_below_3_gib"
+              and stopped["confirmed"] is True,
+              "Second controlled stop not proven")
+    resources = [row for row in rows if row["event"] == "resources"]
+    p.require(bool(resources), "Missing resource evidence")
+    last = resources[-1]
+    p.require(last["decision"]["ok"] is False
+              and last["decision"]["critical"] == ["host_available_below_3_gib"]
+              and last["sample"]["host_available"] < 3*GIB
+              and last["sample"]["container_running"] is True
+              and last["sample"]["oom_killed"] is False
+              and last["sample"]["restart_count"] == start["baseline"]["restart_count"],
+              "Second failure resource evidence differs")
+    return sha(raw)
+
+
+def validate_container(obj: dict, identity: str, restart_count: int) -> None:
+    state = obj["State"]
+    cfg = obj["Config"]
+    p.require(obj["Id"] == identity and obj["Name"] == "/" + p.LIVE_CONTAINER
+              and obj["RestartCount"] == restart_count
+              and state["Status"] == "exited" and state["Running"] is False
+              and state["ExitCode"] == 143 and state["OOMKilled"] is False,
+              "Unexpected original stopped container state")
+    p.require(cfg["Image"] == "qdrant/qdrant:v1.18.0"
+              and cfg["WorkingDir"] == "/qdrant"
+              and cfg["Cmd"] == ["./entrypoint.sh"]
+              and not cfg.get("Entrypoint"),
+              "Unexpected image, working directory or custom startup command")
+    env = dict(item.split("=", 1) for item in cfg["Env"])
+    p.require(env.get("RUN_MODE") == "production"
+              and not any(k.upper().startswith("QDRANT__STORAGE") for k in env)
+              and env.get("QDRANT_ALLOW_RECOVERY_MODE", "false").lower() != "true",
+              "Configuration may be overridden by environment")
+    mounts = obj["Mounts"]
+    p.require(len(mounts) == 1 and mounts[0]["Type"] == "volume"
+              and mounts[0]["Destination"] == "/qdrant/storage"
+              and mounts[0]["RW"] is True,
+              "Unexpected live mounts; no config write allowed")
+    host = obj["HostConfig"]
+    p.require(not host["ReadonlyRootfs"]
+              and host["Memory"] == 0 and host["MemorySwap"] == 0
+              and host["RestartPolicy"]["Name"] == "unless-stopped",
+              "Original container resource policy changed")
+    for port in ("6333", "6334"):
+        p.require(host["PortBindings"].get(port + "/tcp") ==
+                  [{"HostIp": "127.0.0.1", "HostPort": port}],
+                  "Unexpected live port binding")
+
+
+def config_inventory(identity: str) -> dict[str, str]:
+    # Copy only the small config directory, never storage or snapshots.
+    with tempfile.TemporaryDirectory(prefix="workmind-qdrant-config-") as directory:
+        root = Path(directory)
+        p.docker("cp", identity + ":/qdrant/config/.", str(root), timeout=30)
+        files = {}
+        for file in root.iterdir():
+            p.require(file.is_file() and not file.is_symlink(),
+                      "Unexpected config directory entry")
+            files[file.name] = sha(file.read_bytes())
+        p.require("config.yaml" in files and "production.yaml" in files,
+                  "Expected image configuration not found")
+        return files
+
+
+def require_no_local(files: dict) -> None:
+    p.require(not any(Path(name).stem.lower() == "local" for name in files),
+              "Existing local config; do not overwrite or merge automatically")
+
+
+def write_local(identity: str, before: dict, journal: a.Journal | None = None) -> None:
+    require_no_local(before)
+    p.require(config_inventory(identity) == before, "Config changed before copy")
+    with tempfile.TemporaryDirectory(prefix="workmind-qdrant-local-") as directory:
+        path = Path(directory) / "local.yaml"
+        path.write_bytes(LOCAL)
+        if journal:
+            journal.add("config_copy_intent", path="/qdrant/config/local.yaml",
+                        original_config_inventory=before, local_sha256=sha(LOCAL),
+                        original_local_absent=True)
+        p.docker("cp", str(path), identity + ":/qdrant/config/local.yaml", timeout=30)
+    p.require(config_inventory(identity) == {**before, "local.yaml": sha(LOCAL)},
+              "Config read-back mismatch")
+    if journal:
+        journal.add("config_copy_verified", local_sha256=sha(LOCAL))
+
+
+def host_sample(root: Path, vhdx: Path, baseline: a.ResourceSample) -> dict:
+    # No Docker exec/inspect or HTTP calls in the independent fast guard.
+    return {"host_available": a.host_available(),
+            "system_free": shutil.disk_usage(root.anchor).free,
+            "data_free": shutil.disk_usage(vhdx.anchor).free,
+            "vhdx_growth_bytes": vhdx.stat().st_size - baseline.vhdx_bytes}
+
+
+def host_critical(sample: dict) -> list[str]:
+    reasons = []
+    if sample["host_available"] < 3*GIB:
+        reasons.append("host_available_below_3_gib")
+    if sample["system_free"] < 20*GIB:
+        reasons.append("system_free_below_20_gib")
+    if sample["data_free"] < 200*GIB:
+        reasons.append("data_free_below_200_gib")
+    if sample["vhdx_growth_bytes"] >= 60*GIB:
+        reasons.append("vhdx_growth_at_least_60_gib")
+    return reasons
+
+
+class FastGuard:
+    """One-second host guard, independent of slow guest/API calls.
+
+    A stop during docker start is latched immediately, but the one-shot Docker
+    stop is not issued before the start command has returned. This prevents a
+    stop-before-start race that could leave a late-started container running.
+    """
+    def __init__(self, watch: a.Watchdog):
+        self.watch = watch
+        self.done = threading.Event()
+        self.start_complete = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="scale-host-fast-guard")
+        self.reason = ""
+
+    def trip(self, reason: str) -> None:
+        self.reason = reason
+        self.watch.stopped.set()
+        p.say("FAST HOST STOP: " + reason)
+        self.watch.safe_log("fast_host_stop", reason=reason)
+        self.start_complete.wait()
+        self.watch.halt(reason)
+
+    def run(self) -> None:
+        sequence = 0
+        while not self.done.is_set() and not self.watch.stopped.is_set():
+            try:
+                sample = host_sample(self.watch.root, self.watch.vhdx,
+                                     self.watch.baseline)
+                critical = host_critical(sample)
+                if self.watch.stop_file.exists():
+                    critical.append("operator stop file")
+                if sequence % 10 == 0 or critical:
+                    self.watch.safe_log("fast_host_resources", sample=sample,
+                                        critical=critical)
+                if critical:
+                    self.trip(", ".join(critical))
+                    return
+            except Exception as exc:
+                self.trip("fast host monitoring failed: " + str(exc))
+                return
+            sequence += 1
+            self.done.wait(1)
+
+
+def check_headroom(root: Path, vhdx: Path, baseline: a.ResourceSample) -> None:
+    sample = host_sample(root, vhdx, baseline)
+    p.require(not host_critical(sample), "Original resource budget exceeded")
+    # Extra launch headroom, not a relaxation of the original stop thresholds.
+    p.require(sample["host_available"] >= 8*GIB, "Need >=8 GiB available host RAM before launch")
+    total = int(p.docker("info", "--format", "{{.MemTotal}}", timeout=30))
+    p.require(total >= 19*GIB, "Original WSL memory requirement not met")
+
+
+def wait_scratch(base: str, identity: str) -> None:
+    for _ in range(60):
+        try:
+            with p.OPENER.open(base + "/readyz", timeout=2) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            pass
+        p.require(p.docker("inspect", identity, "--format", "{{.State.Running}}") == "true",
+                  "Isolated image stopped before readiness")
+        time.sleep(2)
+    raise RuntimeError("Isolated image readiness timeout")
+
+
+def scratch_base(identity: str) -> str:
+    port = p.docker("port", identity, "6333/tcp")
+    p.require(port.startswith("127.0.0.1:") and "\n" not in port,
+              "Unsafe scratch port")
+    number = int(port.rsplit(":", 1)[1])
+    p.require(1 <= number <= 65535 and number not in {6333, 6334, 8765},
+              "Unsafe scratch port")
+    return "http://127.0.0.1:" + str(number)
+
+
+def smoke(image: str) -> None:
+    # Small disposable writable layer (persists across test restart), no live
+    # volume, no bind mount, no external image pull. Hard memory limit.
+    token = uuid.uuid4().hex
+    name = "workmind-scale-pilot-lowmem-" + token[:12]
+    volumes = json.loads(p.docker("image", "inspect", image, "--format",
+                                  "{{json .Config.Volumes}}"))
+    p.require(not volumes, "Unexpected image volumes; smoke refused")
+    identity = p.docker(
+        "create", "--pull", "never", "--name", name,
+        "--label", "workmind.scale-pilot=" + token,
+        "--memory", "1536m", "--memory-swap", "1536m", "--cpus", "2",
+        "--pids-limit", "128", "--restart", "no",
+        "--log-driver", "local", "--log-opt", "max-size=1m",
+        "--log-opt", "max-file=1",
+        "-e", "QDRANT__TELEMETRY_DISABLED=true",
+        "--publish", "127.0.0.1::6333", image,
+    )
+    try:
+        obj = json.loads(p.docker("inspect", identity))[0]
+        p.require(obj["Id"] == identity and not obj["Mounts"]
+                  and obj["Image"] == image
+                  and obj["HostConfig"]["Memory"] == 1536*1024**2
+                  and obj["HostConfig"]["MemorySwap"] == 1536*1024**2
+                  and obj["Config"]["Labels"]["workmind.scale-pilot"] == token,
+                  "Smoke isolation not proven")
+        p.docker("start", identity)
+        base = scratch_base(identity)
+        wait_scratch(base, identity)
+        path = "/collections/" + p.TEST_COLLECTION
+        p.qdrant(base, path, "PUT", {"vectors": {"size": 4, "distance": "Cosine"}})
+        p.qdrant(base, path + "/points?wait=true", "PUT",
+                 {"points": [{"id": 1, "vector": [1, 0, 0, 0],
+                              "payload": {"source_type": "email"}},
+                             {"id": 2, "vector": [0, 1, 0, 0],
+                              "payload": {"source_type": "document"}}]})
+        p.qdrant(base, path + "/index?wait=true", "PUT",
+                 {"field_name": "source_type", "field_schema": "keyword"})
+        before = p.qdrant(base, path)
+        p.require(before["payload_schema"]["source_type"]["points"] == 2,
+                  "Smoke payload index incomplete")
+        p.docker("stop", "--timeout", "-1", identity, timeout=120)
+        files = config_inventory(identity)
+        write_local(identity, files)
+        p.docker("start", identity)
+        base = scratch_base(identity)
+        wait_scratch(base, identity)
+        after = p.qdrant(base, path)
+        p.require(after["config"] == before["config"]
+                  and after["payload_schema"]["source_type"]["points"] == 2
+                  and after["points_count"] == 2,
+                  "Smoke restart changed persisted collection configuration")
+        counted = p.qdrant(base, path + "/points/count", "POST",
+                            {"exact": True, "filter": {"must": [
+                                {"key": "source_type", "match": {"value": "email"}}]}})
+        p.require(counted["count"] == 1, "Smoke filtered count mismatch")
+        p.say("ISOLATED LOW MEMORY RESTART: PASS")
+    finally:
+        obj = json.loads(p.docker("inspect", identity))[0]
+        p.require(obj["Id"] == identity
+                  and obj["Config"]["Labels"]["workmind.scale-pilot"] == token
+                  and not obj["Mounts"], "Smoke ownership/isolation not proven")
+        if obj["State"]["Running"]:
+            p.docker("stop", "--timeout", "-1", identity, timeout=120)
+        p.docker("rm", identity)
+        p.say("ISOLATED CONTAINER REMOVED")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("project-root", "vhdx", "checkpoint", "rehearsal-report", "journal-directory"):
+        parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--expected-points", required=True, type=int)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    directory = args.journal_directory
+    original = directory / a.JOURNAL_NAME
+    second = directory / prev.RESUME_JOURNAL
+    target = directory / JOURNAL
+    stop_file = directory / "search-scale-live-migration.stop"
+    p.require(not target.exists() and not stop_file.exists(),
+              "Existing recovery journal or stop request; no retry")
+    start, original_digest = prev.read_original_journal(original)
+    expected = args.expected_points
+    second_digest = read_resume_journal(second, start, original_digest, original, expected)
+    live = start["live"]
+    p.require(Path(start["rehearsal_report"]).resolve() == args.rehearsal_report.resolve(),
+              "Original rehearsal path differs")
+    a.checkpoint_report(args.rehearsal_report, live)
+    cp = r.checkpoint_metadata(args.checkpoint, expected)
+    p.require(cp["checkpoint_manifest_sha256"] == live["backup"]["checkpoint_manifest_sha256"],
+              "Checkpoint manifest changed")
+    p.require(args.vhdx.is_file() and args.vhdx.suffix.lower() == ".vhdx"
+              and args.vhdx.drive.upper() != args.project_root.drive.upper(),
+              "Exact separate Docker VHDX required")
+    baseline = a.ResourceSample(**start["baseline"])
+    identity = start["identity"]
+
+    def verify_unchanged() -> dict:
+        p.require(sha(original.read_bytes()) == original_digest
+                  and sha(second.read_bytes()) == second_digest
+                  and not stop_file.exists(), "Journal changed or stop requested")
+        obj = a.inspect_container(identity)
+        validate_container(obj, identity, baseline.restart_count)
+        return obj
+
+    obj = verify_unchanged()
+    files = config_inventory(identity)
+    require_no_local(files)
+    check_headroom(args.project_root, args.vhdx, baseline)
+    p.say("BOTH ORIGINAL JOURNALS: PASS")
+    p.say("CHECKPOINT METADATA: PASS (large files not rehashed)")
+    p.say("EXISTING CONTAINER AND CONFIG: PASS; local.yaml absent")
+    p.say("ORIGINAL RESOURCE LIMITS: PASS")
+    if args.smoke or args.apply:
+        smoke(obj["Image"])
+    if not args.apply:
+        p.say("PREFLIGHT COMPLETE; LIVE CONTAINER NOT STARTED OR CHANGED")
+        return
+    p.say("Only source_type recovery; no collection API writes. Container stops on success or failure.")
+    p.require(input("Type " + CONFIRMATION + " to proceed: ").strip() == CONFIRMATION,
+              "Cancelled; no live changes")
+    verify_unchanged()
+    check_headroom(args.project_root, args.vhdx, baseline)
+    p.require(config_inventory(identity) == files, "Original config changed")
+    journal = a.Journal(target)
+    journal.add("recovery_start", original_sha256=original_digest,
+                resume_sha256=second_digest, identity=identity, expected=expected,
+                baseline=vars(baseline), checkpoint_manifest_sha256=cp["checkpoint_manifest_sha256"],
+                original_config_inventory=files, local_sha256=sha(LOCAL))
+    watch = a.Watchdog(args.project_root, args.vhdx, identity, baseline, journal, stop_file)
+    fast = FastGuard(watch)
+    slow_started = False
+    start_attempted = False
+    verified = False
+    try:
+        fast.thread.start()
+        watch.check()
+        write_local(identity, files, journal)
+        verify_unchanged()
+        watch.check()
+        check_headroom(args.project_root, args.vhdx, baseline)
+        journal.add("restart_intent", identity=identity)
+        watch.started_mutation.set()
+        start_attempted = True
+        try:
+            watch.check()
+            p.docker("start", identity, timeout=60)
+            journal.add("restart_response")
+        finally:
+            fast.start_complete.set()
+        watch.check()
+        watch.thread.start()
+        slow_started = True
+        prev.wait_ready(watch)
+        info = a.read_info()
+        m.verify_paused_source_type(info, expected, live["before_config"])
+        a.require_idle()
+        a.wait_index_verified(watch, "source_type", expected)
+        fresh = r.preflight(args.project_root, args.vhdx, expected, args.checkpoint,
+                            paused_baseline=live["before_config"])
+        p.require(fresh["database_stats"] == live["database_stats"],
+                  "Database statistics changed")
+        counts = prev.verify_source_type_counts(expected)
+        info = a.read_info()
+        m.verify_paused_source_type(info, expected, live["before_config"])
+        m.verify_indexes(info, expected, ("source_type",))
+        a.require_idle()
+        watch.check()
+        journal.add("source_type_recovery_verified", counts=counts, points=expected,
+                    collection_status=info["status"], payload_schema=info["payload_schema"],
+                    temporary_local_sha256=sha(LOCAL))
+        verified = True
+    except BaseException as exc:
+        watch.safe_log("recovery_failed", error=repr(exc))
+        # Never let a stop precede a still-in-flight start command.
+        fast.start_complete.set()
+        watch.halt("low-memory recovery failed: " + str(exc))
+        raise
+    finally:
+        fast.start_complete.set()
+        fast.done.set()
+        watch.done.set()
+        if fast.thread.ident is not None:
+            fast.thread.join()
+        if slow_started:
+            watch.thread.join()
+        # Even on success, never leave this unguarded maintenance instance up.
+        if start_attempted:
+            try:
+                after = a.inspect_container(identity)
+                p.require(after["Id"] == identity, "Container identity changed")
+                if after["State"]["Running"]:
+                    p.docker("stop", "--timeout", "-1", identity, timeout=600)
+                after = a.inspect_container(identity)
+                p.require(after["State"]["Status"] == "exited"
+                          and not after["State"]["Running"]
+                          and after["State"]["ExitCode"] == 143
+                          and not after["State"]["OOMKilled"]
+                          and after["RestartCount"] == baseline.restart_count,
+                          "Final graceful stopped state not proven")
+                journal.add("final_stop_verified", identity=identity, exit_code=143)
+            except Exception as exc:
+                watch.safe_log("final_stop_unconfirmed", error=str(exc))
+                raise
+    watch.check()
+    p.require(verified, "Recovery not verified")
+    journal.add("recovery_complete", container_stopped=True,
+                temporary_config_retained=True, migration_complete=False)
+    p.say("SOURCE_TYPE RECOVERY: PASS; QDRANT STOPPED")
+    p.say("Temporary local.yaml retained. No source_id or INT8 changes. Separate continuation required.")
+
+
+if __name__ == "__main__":
+    main()

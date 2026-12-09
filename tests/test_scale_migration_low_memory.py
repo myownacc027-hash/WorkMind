@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import threading
+
+import pytest
+
+from scripts.diagnostics import scale_migration_low_memory as lm
+
+
+def journal_rows(original, start):
+    return [
+        {"event": "resume_start", "original_sha256": "abc",
+         "original_journal": str(original), "original_identity": "container",
+         "baseline": start["baseline"], "expected": 100},
+        {"event": "restart_intent", "identity": "container"},
+        {"event": "restart_response"},
+        {"event": "resources", "decision": {"ok": False,
+         "critical": ["host_available_below_3_gib"]},
+         "sample": {"host_available": lm.GIB, "container_running": True,
+                    "oom_killed": False, "restart_count": 0}},
+        {"event": "resume_failed", "error": "RuntimeError('Watchdog stopped migration')"},
+        {"event": "stop_requested", "reason": "host_available_below_3_gib"},
+        {"event": "container_stop_result", "confirmed": True},
+    ]
+
+
+def write_rows(path, rows):
+    raw = "".join(json.dumps(row) + "\n" for row in rows).encode()
+    path.write_bytes(raw)
+    return raw
+
+
+@pytest.mark.parametrize("bad", [None, "hash", "identity", "mutation", "reason",
+                                "stop", "resource", "baseline", "count"])
+def test_resume_requires_exact_failure(tmp_path, bad):
+    original = tmp_path / "original.jsonl"
+    start = {"identity": "container", "baseline": {"restart_count": 0},
+             "live": {"points": 100}}
+    rows = journal_rows(original, start)
+    if bad == "hash":
+        rows[0]["original_sha256"] = "other"
+    elif bad == "identity":
+        rows[1]["identity"] = "different"
+    elif bad == "mutation":
+        rows.insert(3, {"event": "operation_intent", "operation": "index_source_id"})
+    elif bad == "reason":
+        rows[-2]["reason"] = "unknown"
+    elif bad == "stop":
+        rows[-1]["confirmed"] = False
+    elif bad == "resource":
+        rows[3]["sample"]["host_available"] = 4*lm.GIB
+    elif bad == "baseline":
+        rows[0]["baseline"] = {"restart_count": 1}
+    elif bad == "count":
+        rows[0]["expected"] = 99
+    path = tmp_path / "resume.jsonl"
+    raw = write_rows(path, rows)
+    if bad:
+        with pytest.raises(RuntimeError):
+            lm.read_resume_journal(path, start, "abc", original, 100)
+    else:
+        assert lm.read_resume_journal(path, start, "abc", original, 100) == hashlib.sha256(raw).hexdigest()
+    assert path.read_bytes() == raw
+
+
+def stopped_container():
+    return {"Id": "id", "Name": "/workmind-qdrant", "RestartCount": 0,
+            "State": {"Status": "exited", "Running": False, "ExitCode": 143,
+                      "OOMKilled": False},
+            "Config": {"Image": "qdrant/qdrant:v1.18.0", "WorkingDir": "/qdrant",
+                       "Cmd": ["./entrypoint.sh"], "Entrypoint": None,
+                       "Env": ["RUN_MODE=production"]},
+            "Mounts": [{"Type": "volume", "Destination": "/qdrant/storage", "RW": True}],
+            "HostConfig": {"ReadonlyRootfs": False, "Memory": 0, "MemorySwap": 0,
+                           "RestartPolicy": {"Name": "unless-stopped"},
+                           "PortBindings": {p+"/tcp": [{"HostIp": "127.0.0.1", "HostPort": p}]
+                                            for p in ("6333", "6334")}}}
+
+
+@pytest.mark.parametrize("bad", [None, "id", "oom", "running", "env", "cmd", "mount", "port", "memory"])
+def test_container_preconditions(bad):
+    obj = stopped_container()
+    if bad == "id":
+        obj["Id"] = "other"
+    elif bad == "oom":
+        obj["State"]["OOMKilled"] = True
+    elif bad == "running":
+        obj["State"]["Running"] = True
+    elif bad == "env":
+        obj["Config"]["Env"].append("QDRANT__STORAGE__LOW_MEMORY_MODE=disabled")
+    elif bad == "cmd":
+        obj["Config"]["Cmd"].append("--config-path=/custom")
+    elif bad == "mount":
+        obj["Mounts"].append({"Type": "bind", "Destination": "/qdrant/config"})
+    elif bad == "port":
+        obj["HostConfig"]["PortBindings"]["6333/tcp"][0]["HostIp"] = "0.0.0.0"
+    elif bad == "memory":
+        obj["HostConfig"]["Memory"] = lm.GIB
+    if bad:
+        with pytest.raises(RuntimeError):
+            lm.validate_container(obj, "id", 0)
+    else:
+        lm.validate_container(obj, "id", 0)
+
+
+@pytest.mark.parametrize("key, threshold, reason", [
+    ("host_available", 3, "host_available_below_3_gib"),
+    ("system_free", 20, "system_free_below_20_gib"),
+    ("data_free", 200, "data_free_below_200_gib"),
+    ("vhdx_growth_bytes", 60, "vhdx_growth_at_least_60_gib"),
+])
+def test_fast_guard_preserves_thresholds(key, threshold, reason):
+    sample = {"host_available": 10*lm.GIB, "system_free": 30*lm.GIB,
+              "data_free": 300*lm.GIB, "vhdx_growth_bytes": 0}
+    assert lm.host_critical(sample) == []
+    sample[key] = threshold*lm.GIB
+    if key == "vhdx_growth_bytes":
+        assert lm.host_critical(sample) == [reason]
+        sample[key] -= 1
+        assert lm.host_critical(sample) == []
+    else:
+        assert lm.host_critical(sample) == []
+        sample[key] -= 1
+        assert lm.host_critical(sample) == [reason]
+
+
+def test_trip_latches_without_stopping_before_start():
+    halted = []
+    watch = SimpleNamespace(stopped=threading.Event(),
+                            safe_log=lambda *a, **k: None,
+                            halt=halted.append)
+    fast = lm.FastGuard(watch)
+    thread = threading.Thread(target=fast.trip, args=("pressure",))
+    thread.start()
+    try:
+        assert watch.stopped.wait(1)
+        assert halted == []
+    finally:
+        fast.start_complete.set()
+        thread.join(2)
+    assert halted == ["pressure"]
+
+
+def test_local_copy_requires_absent_config_and_exact_readback(monkeypatch):
+    before = {"config.yaml": "a", "production.yaml": "b"}
+    state = copy.deepcopy(before)
+    calls = []
+
+    def docker(*args, **kwargs):
+        calls.append(args)
+        assert args[0] == "cp"
+        assert args[-1] == "id:/qdrant/config/local.yaml"
+        assert Path(args[1]).read_bytes() == lm.LOCAL
+        state["local.yaml"] = lm.sha(lm.LOCAL)
+
+    monkeypatch.setattr(lm, "config_inventory", lambda identity: dict(state))
+    monkeypatch.setattr(lm.p, "docker", docker)
+    lm.write_local("id", before)
+    assert len(calls) == 1
+    with pytest.raises(RuntimeError, match="Existing local config"):
+        lm.write_local("id", state)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("name", ["local.yaml", "local.yml", "local.json", "local.toml", "local.ini"])
+def test_any_existing_local_config_blocks(name):
+    with pytest.raises(RuntimeError):
+        lm.require_no_local({name: "hash"})
+
+
+def test_scratch_port_is_checked_after_each_restart(monkeypatch):
+    ports = iter(["127.0.0.1:50231", "127.0.0.1:50232", "127.0.0.1:6333"])
+    monkeypatch.setattr(lm.p, "docker", lambda *args: next(ports))
+    assert lm.scratch_base("id") == "http://127.0.0.1:50231"
+    assert lm.scratch_base("id") == "http://127.0.0.1:50232"
+    with pytest.raises(RuntimeError, match="Unsafe scratch port"):
+        lm.scratch_base("id")
