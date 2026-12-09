@@ -350,7 +350,11 @@ def main() -> None:
     checkpoint_report(args.rehearsal_report, live)
     identity = inspect_container(p.LIVE_CONTAINER)["Id"]
     base = resource_sample(args.project_root, args.vhdx, identity)
-    p.require(assess(base, base)["ok"], "Initial resource guard failed")
+    initial_decision = assess(base, base)
+    p.say("INITIAL RESOURCES: " + json.dumps(vars(base)))
+    p.say("INITIAL RESOURCE GUARD: " + json.dumps(initial_decision))
+    p.require(initial_decision["ok"],
+              "Initial resource guard failed: " + ", ".join(initial_decision["critical"]))
     p.require(base.guest_available >= 2 * GIB, "Initial WSL headroom below 2 GiB")
     p.say("TARGET: " + p.SOURCE + COLLECTION_PATH)
     p.say("POINTS: " + str(args.expected_points))
@@ -368,8 +372,14 @@ def main() -> None:
               "Cancelled; no changes made")
     # Confirmation can take time; recheck current resource/identity baseline.
     current = resource_sample(args.project_root, args.vhdx, identity)
-    p.require(assess(current, base)["ok"] and current.guest_available >= 2 * GIB,
-              "Resources changed while awaiting confirmation")
+    current_decision = assess(current, base)
+    p.say("PRE-APPLY RESOURCES: " + json.dumps(vars(current)))
+    p.say("PRE-APPLY RESOURCE GUARD: " + json.dumps(current_decision))
+    p.require(current_decision["ok"],
+              "Resources changed while awaiting confirmation: "
+              + ", ".join(current_decision["critical"]))
+    p.require(current.guest_available >= 2 * GIB,
+              "WSL headroom fell below 2 GiB while awaiting confirmation")
     p.require(not stop_file.exists(), "Stop request appeared")
     journal = Journal(journal_path)
     journal.add("start", live=live, baseline=vars(base),
