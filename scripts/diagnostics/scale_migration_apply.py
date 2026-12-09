@@ -371,6 +371,35 @@ def index_check(root: Path, expected: int) -> dict:
     return data
 
 
+def finish_migration(watch: Watchdog, root: Path, expected: int, *,
+                     fields: tuple[str, ...]) -> None:
+    journal = watch.journal
+    p.require(fields in (m.REQUIRED_FIELDS, ('source_id',)), 'Unexpected continuation fields')
+    for field in fields:
+        write_operation(watch, "index_" + field, "PUT",
+                        COLLECTION_PATH + "/index?wait=true", m.payload_index(field))
+        wait_index_verified(watch, field, expected)
+        require_idle()
+        journal.add("operation_verified", operation="index_" + field)
+        p.say("INDEX VERIFIED: " + field)
+    write_operation(watch, "target_configuration", "PATCH", COLLECTION_PATH,
+                    m.migration_patch())
+    m.verify_target(read_info(), expected, jobs=0)
+    require_idle()
+    journal.add("operation_verified", operation="target_configuration")
+    write_operation(watch, "activate_single_optimizer", "PATCH", COLLECTION_PATH,
+                    m.optimizer_patch(1))
+    m.verify_target(read_info(), expected, jobs=1)
+    journal.add("operation_verified", operation="activate_single_optimizer")
+    final = wait_converged(watch, expected)
+    check = index_check(root, expected)
+    watch.check()
+    journal.add("migration_verified", collection=final,
+                index_check=check, resource_high_water=watch.high_water)
+    p.say("MIGRATION COMPLETE; INDEX CONSISTENCY PASS")
+    p.say("Search acceptance and new post-maintenance recovery point still required.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", required=True, type=Path)
@@ -440,29 +469,7 @@ def main() -> None:
                         m.optimizer_patch(0))
         require_idle()
         journal.add("operation_verified", operation="pause_optimizer")
-        for field in m.REQUIRED_FIELDS:
-            write_operation(watch, "index_" + field, "PUT",
-                            COLLECTION_PATH + "/index?wait=true", m.payload_index(field))
-            wait_index_verified(watch, field, args.expected_points)
-            require_idle()
-            journal.add("operation_verified", operation="index_" + field)
-            p.say("INDEX VERIFIED: " + field)
-        write_operation(watch, "target_configuration", "PATCH", COLLECTION_PATH,
-                        m.migration_patch())
-        m.verify_target(read_info(), args.expected_points, jobs=0)
-        require_idle()
-        journal.add("operation_verified", operation="target_configuration")
-        write_operation(watch, "activate_single_optimizer", "PATCH", COLLECTION_PATH,
-                        m.optimizer_patch(1))
-        m.verify_target(read_info(), args.expected_points, jobs=1)
-        journal.add("operation_verified", operation="activate_single_optimizer")
-        final = wait_converged(watch, args.expected_points)
-        check = index_check(args.project_root, args.expected_points)
-        watch.check()
-        journal.add("migration_verified", collection=final,
-                    index_check=check, resource_high_water=watch.high_water)
-        p.say("MIGRATION COMPLETE; INDEX CONSISTENCY PASS")
-        p.say("Search acceptance and new post-maintenance recovery point still required.")
+        finish_migration(watch, args.project_root, args.expected_points, fields=m.REQUIRED_FIELDS)
     except BaseException as exc:
         watch.safe_log("migration_failed", error=repr(exc))
         watch.halt("migration interrupted or validation failed: " + str(exc))
