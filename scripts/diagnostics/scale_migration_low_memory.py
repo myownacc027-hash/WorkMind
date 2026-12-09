@@ -234,6 +234,96 @@ def scratch_base(identity: str) -> str:
     return "http://127.0.0.1:" + str(number)
 
 
+SMOKE_POINTS = [
+    {"id": 1, "vector": [1, 0, 0, 0], "payload": {"source_type": "email"}},
+    {"id": 2, "vector": [0, 1, 0, 0], "payload": {"source_type": "document"}},
+]
+
+
+def persisted_smoke_config(identity: str) -> dict:
+    # Called only against the verified disposable container, while stopped.
+    with tempfile.TemporaryDirectory(prefix="workmind-smoke-config-") as directory:
+        path = Path(directory) / "config.json"
+        p.docker("cp", identity + ":/qdrant/storage/collections/" +
+                 p.TEST_COLLECTION + "/config.json", str(path), timeout=30)
+        raw = path.read_bytes()
+        p.require(len(raw) <= 64*1024, "Unexpected smoke collection config size")
+        result = json.loads(raw)
+        p.require(isinstance(result, dict), "Invalid persisted smoke config")
+        return result
+
+
+def smoke_state(base: str, phase: str) -> dict:
+    path = "/collections/" + p.TEST_COLLECTION
+    info = p.qdrant(base, path)
+    result = {
+        "config": info["config"], "payload_schema": info["payload_schema"],
+        "status": info["status"], "optimizer_status": info["optimizer_status"],
+        "reported_points": info["points_count"], "segments": info["segments_count"],
+        "exact_count": p.qdrant(base, path + "/points/count", "POST",
+                                {"exact": True})["count"],
+        "filter_counts": {},
+    }
+    for field in ("email", "document"):
+        result["filter_counts"][field] = p.qdrant(
+            base, path + "/points/count", "POST", {"exact": True, "filter": {
+                "must": [{"key": "source_type", "match": {"value": field}}]
+            }})["count"]
+    points = p.qdrant(base, path + "/points", "POST",
+                      {"ids": [1, 2], "with_payload": True, "with_vector": True})
+    result["points"] = sorted(points, key=lambda point: point["id"])
+    progress = p.qdrant(base, path + "/optimizations")
+    result["running_optimizers"] = progress["running"]
+    # Synthetic data only. Log complete observations before making assertions.
+    p.say("SMOKE STATE " + phase + ": " + json.dumps(result, sort_keys=True))
+    return result
+
+
+def differing_paths(before, after, path="config") -> list[str]:
+    if isinstance(before, dict) and isinstance(after, dict):
+        changed = []
+        for key in sorted(set(before) | set(after)):
+            child = path + "." + str(key)
+            if key not in before or key not in after:
+                changed.append(child)
+            else:
+                changed.extend(differing_paths(before[key], after[key], child))
+        return changed
+    return [] if before == after else [path]
+
+
+def smoke_errors(state: dict, reference: dict | None = None) -> list[str]:
+    errors = []
+    config = state["config"]
+    if state["status"] not in {"green", "yellow", "grey"} or state["optimizer_status"] != "ok":
+        errors.append("collection health")
+    if config["optimizer_config"]["max_optimization_threads"] != 0 or state["running_optimizers"]:
+        errors.append("optimizer not paused")
+    if config["params"]["vectors"]["size"] != 4 or config["params"]["vectors"]["distance"].lower() != "cosine":
+        errors.append("vector configuration")
+    if reference is not None:
+        errors.extend(differing_paths(reference["config"], config))
+    schema = state["payload_schema"]
+    field = schema.get("source_type", {})
+    if set(schema) != {"source_type"} or field.get("data_type") != "keyword":
+        errors.append("payload index schema")
+    if field.get("points") != 2:
+        errors.append("payload index coverage")
+    # GET collection reports approximate counts. Exact API counts, point
+    # identities, payloads and vectors are the authoritative data checks here.
+    if state["exact_count"] != 2:
+        errors.append("exact point count")
+    if state["filter_counts"] != {"email": 1, "document": 1}:
+        errors.append("exact filtered counts")
+    actual = state["points"]
+    if len(actual) != 2 or any(
+        {key: item.get(key) for key in ("id", "vector", "payload")} != expected
+        for item, expected in zip(actual, SMOKE_POINTS)
+    ):
+        errors.append("point identities, vectors or payloads")
+    return errors
+
+
 def smoke(image: str) -> None:
     # Small disposable writable layer (persists across test restart), no live
     # volume, no bind mount, no external image pull. Hard memory limit.
@@ -265,32 +355,54 @@ def smoke(image: str) -> None:
         base = scratch_base(identity)
         wait_scratch(base, identity)
         path = "/collections/" + p.TEST_COLLECTION
-        p.qdrant(base, path, "PUT", {"vectors": {"size": 4, "distance": "Cosine"}})
-        p.qdrant(base, path + "/points?wait=true", "PUT",
-                 {"points": [{"id": 1, "vector": [1, 0, 0, 0],
-                              "payload": {"source_type": "email"}},
-                             {"id": 2, "vector": [0, 1, 0, 0],
-                              "payload": {"source_type": "document"}}]})
-        p.qdrant(base, path + "/index?wait=true", "PUT",
-                 {"field_name": "source_type", "field_schema": "keyword"})
-        before = p.qdrant(base, path)
-        p.require(before["payload_schema"]["source_type"]["points"] == 2,
-                  "Smoke payload index incomplete")
+        p.qdrant(base, path, "PUT", {
+            "vectors": {"size": 4, "distance": "Cosine", "on_disk": False},
+            "on_disk_payload": True,
+            "hnsw_config": {"on_disk": False},
+            "optimizers_config": {"max_optimization_threads": 0,
+                                  "default_segment_number": 2},
+        })
+        p.qdrant(base, path + "/points?wait=true", "PUT", {"points": SMOKE_POINTS})
+        response = p.qdrant(base, path + "/index?wait=true", "PUT",
+                            {"field_name": "source_type", "field_schema": "keyword"})
+        p.require(response["status"] == "completed", "Smoke index operation incomplete")
+        initial = smoke_state(base, "INITIAL")
+        p.require(not smoke_errors(initial), "Initial smoke invalid: " + ", ".join(smoke_errors(initial)))
         p.docker("stop", "--timeout", "-1", identity, timeout=120)
+        original_persisted = persisted_smoke_config(identity)
+
+        # Control restart with no local.yaml: distinguish normal restart
+        # normalization from effects specific to low-memory loading.
+        p.docker("start", identity)
+        base = scratch_base(identity)
+        wait_scratch(base, identity)
+        ordinary = smoke_state(base, "NORMAL_RESTART")
+        p.docker("stop", "--timeout", "-1", identity, timeout=120)
+        ordinary_persisted = persisted_smoke_config(identity)
+
         files = config_inventory(identity)
         write_local(identity, files)
         p.docker("start", identity)
         base = scratch_base(identity)
         wait_scratch(base, identity)
-        after = p.qdrant(base, path)
-        p.require(after["config"] == before["config"]
-                  and after["payload_schema"]["source_type"]["points"] == 2
-                  and after["points_count"] == 2,
-                  "Smoke restart changed persisted collection configuration")
-        counted = p.qdrant(base, path + "/points/count", "POST",
-                            {"exact": True, "filter": {"must": [
-                                {"key": "source_type", "match": {"value": "email"}}]}})
-        p.require(counted["count"] == 1, "Smoke filtered count mismatch")
+        low = smoke_state(base, "LOW_MEMORY_RESTART")
+        p.docker("stop", "--timeout", "-1", identity, timeout=120)
+        low_persisted = persisted_smoke_config(identity)
+        ordinary_errors = smoke_errors(ordinary, initial)
+        low_errors = smoke_errors(low, ordinary)
+        persisted_errors = (
+            differing_paths(original_persisted, ordinary_persisted, "persisted.normal")
+            + differing_paths(ordinary_persisted, low_persisted, "persisted.low_memory")
+        )
+        p.say("SMOKE COMPARISON: " + json.dumps({
+            "normal_restart_errors": ordinary_errors,
+            "low_memory_restart_errors": low_errors,
+            "persisted_config_errors": persisted_errors,
+            "reported_point_counts": [initial["reported_points"],
+                                      ordinary["reported_points"], low["reported_points"]],
+        }))
+        p.require(not ordinary_errors and not low_errors and not persisted_errors,
+                  "Smoke verification failed; see SMOKE STATE and SMOKE COMPARISON")
         p.say("ISOLATED LOW MEMORY RESTART: PASS")
     except Exception:
         # Keep bounded diagnostics before removing the disposable container.

@@ -45,3 +45,10 @@ Official references:
 - https://qdrant.tech/documentation/ops-configuration/administration/
 - https://qdrant.tech/documentation/ops-configuration/configuration/
 - https://raw.githubusercontent.com/qdrant/qdrant/v1.18.0/config/config.yaml
+
+The smoke now explicitly pauses its own optimizer, records the initial state,
+performs an ordinary restart as a control, then a low-memory restart. It
+compares the complete API configuration and the persisted collection config.json
+at each stage. Exact total/filtered counts and both synthetic points are verified
+independently of the approximate GET collection points_count. Full index coverage
+remains mandatory; production validators and resource guards are unchanged.

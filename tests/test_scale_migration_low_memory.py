@@ -217,3 +217,65 @@ def test_smoke_logging_options_and_cleanup_after_failed_start(monkeypatch):
         ("inspect", "scratch-id"),
         ("rm", "scratch-id"),
     ]
+
+
+def valid_smoke_state():
+    return {
+        "config": {"optimizer_config": {"max_optimization_threads": 0},
+                   "params": {"vectors": {"size": 4, "distance": "Cosine", "on_disk": False}}},
+        "status": "green", "optimizer_status": "ok", "running_optimizers": [],
+        "payload_schema": {"source_type": {"data_type": "keyword", "points": 2}},
+        "reported_points": 2, "exact_count": 2,
+        "filter_counts": {"email": 1, "document": 1},
+        "points": copy.deepcopy(lm.SMOKE_POINTS),
+    }
+
+
+@pytest.mark.parametrize("change, error", [
+    ("config", "config.params.vectors.on_disk"),
+    ("index", "payload index coverage"),
+    ("schema", "payload index schema"),
+    ("exact", "exact point count"),
+    ("filtered", "exact filtered counts"),
+    ("vector", "point identities, vectors or payloads"),
+    ("payload", "point identities, vectors or payloads"),
+    ("optimizer", "optimizer not paused"),
+    ("health", "collection health"),
+])
+def test_smoke_checks_are_independent(change, error):
+    before = valid_smoke_state()
+    after = copy.deepcopy(before)
+    if change == "config":
+        after["config"]["params"]["vectors"]["on_disk"] = True
+    elif change == "index":
+        after["payload_schema"]["source_type"]["points"] = 1
+    elif change == "schema":
+        after["payload_schema"]["source_type"]["data_type"] = "integer"
+    elif change == "exact":
+        after["exact_count"] = 1
+    elif change == "filtered":
+        after["filter_counts"]["document"] = 0
+    elif change == "vector":
+        after["points"][0]["vector"] = [0, 0, 1, 0]
+    elif change == "payload":
+        after["points"][1]["payload"]["source_type"] = "email"
+    elif change == "optimizer":
+        after["running_optimizers"] = [{"job": 1}]
+    elif change == "health":
+        after["status"] = "red"
+    assert lm.smoke_errors(after, before) == [error]
+
+
+def test_approximate_count_is_diagnostic_not_integrity_evidence():
+    before = valid_smoke_state()
+    after = copy.deepcopy(before)
+    after["reported_points"] = 4
+    assert lm.smoke_errors(after, before) == []
+    after["exact_count"] = 4
+    assert lm.smoke_errors(after, before) == ["exact point count"]
+
+
+def test_persisted_config_diff_includes_added_and_removed_keys():
+    assert lm.differing_paths({"a": 1, "b": {"x": 2}},
+                              {"b": {"x": 3, "y": 4}}, "persisted") == [
+        "persisted.a", "persisted.b.x", "persisted.b.y"]
