@@ -302,15 +302,42 @@ def test_segment_counter_is_observation_not_completeness_certificate(indexed, ag
 
 
 @pytest.mark.parametrize("points, indexed, aggregate", [
-    ([1, 1], [4, None], 4),  # global schema can hide a missing segment index
-    ([1, 1], [4, 0], 4),     # overcount cannot hide undercoverage elsewhere
-    ([1, 1], [2, 2], 3),     # inconsistent aggregate
-    ([2, 1], [2, 1], 3),     # inconsistent total
-    ([2, 0], [2, 1], 3),     # indexed points on empty segment
+    ([1, 1], [4, None], 4),  # missing schema on a nonempty segment
+    ([1, 1], [4, -1], 3),   # impossible counter
+    ([1, -1], [1, 1], 2),   # impossible point count
 ])
-def test_segment_evidence_rejects_bad_coverage(points, indexed, aggregate):
+def test_segment_evidence_rejects_structural_failure(points, indexed, aggregate):
     with pytest.raises(RuntimeError):
         lm.segment_index_evidence(segment_telemetry(points, indexed), "test", 2, 2, aggregate)
+
+
+@pytest.mark.parametrize("points, indexed, aggregate", [
+    ([2, 0], [2, 2], 4),  # observed restart: empty segment reports index entries
+    ([2, 0], [2, 1], 3),
+    ([1, 1], [4, 0], 4),  # local undercount and overcount
+    ([1, 1], [2, 0], 2),  # anomalies can cancel in the aggregate
+    ([1, 1], [2, 2], 3),  # inconsistent aggregate
+    ([2, 1], [2, 1], 3),  # reported point total differs from exact total
+    ([1, 1], [0, 0], 0),  # counter undercounts; no completeness certification
+])
+def test_numeric_counter_discrepancies_are_observations_not_certificates(points, indexed, aggregate):
+    evidence = lm.segment_index_evidence(segment_telemetry(points, indexed),
+                                         "test", 2, 2, aggregate)
+    assert evidence["counter_anomaly"] is True
+    assert evidence["counter_issues"]
+
+
+def test_initial_empty_segment_without_index_is_not_data_loss():
+    evidence = lm.segment_index_evidence(segment_telemetry([2, 0], [2, None]),
+                                         "test", 2, 2, 2)
+    assert evidence["counter_anomaly"] is False
+
+
+def test_wrong_segment_index_type_is_structural_failure():
+    telemetry = segment_telemetry([2, 0], [2, 2])
+    telemetry["collections"]["collections"][0]["shards"][0]["local"]["segments"][0]["info"]["index_schema"]["source_type"]["data_type"] = "integer"
+    with pytest.raises(RuntimeError, match="Wrong segment source_type index type"):
+        lm.segment_index_evidence(telemetry, "test", 2, 2, 4)
 
 
 def test_observed_restart_overcount_not_accepted_in_initial_smoke():
@@ -320,7 +347,11 @@ def test_observed_restart_overcount_not_accepted_in_initial_smoke():
     assert lm.smoke_errors(state, observe_restart_counter=True) == []
     state["filtered_ids"]["email"] = [2]
     assert lm.smoke_errors(state, observe_restart_counter=True) == ["filtered point identities"]
-    state["payload_schema"]["source_type"]["points"] = 3
+    state["filtered_ids"]["email"] = [1]
+    for count in (0, 1, 3, 10):
+        state["payload_schema"]["source_type"]["points"] = count
+        assert lm.smoke_errors(state, observe_restart_counter=True) == []
+    state["payload_schema"]["source_type"]["points"] = -1
     assert "payload index coverage" in lm.smoke_errors(state, observe_restart_counter=True)
 
 
@@ -336,3 +367,28 @@ def test_legacy_production_validators_remain_strict():
     lm.m.verify_paused_source_type(info, 2, config, observe_counter_overcount=True)
     with pytest.raises(RuntimeError, match="Incomplete payload index"):
         lm.m.verify_indexes(info, 2, ("source_type",))
+
+
+def test_observation_only_uses_exact_count_in_preflight_not_reported_count():
+    config = {"optimizer_config": {"max_optimization_threads": None}}
+    paused = copy.deepcopy(config)
+    paused["optimizer_config"]["max_optimization_threads"] = 0
+    info = {"config": paused, "status": "green", "optimizer_status": "ok",
+            "points_count": 4, "payload_schema": {
+                "source_type": {"data_type": "keyword", "points": 2}}}
+    with pytest.raises(RuntimeError, match="Point count changed"):
+        lm.m.verify_paused_source_type(info, 2, config)
+    lm.m.verify_paused_source_type(info, 2, config, observe_counter_overcount=True)
+
+
+def test_empty_segment_overcount_does_not_mask_failed_filter_or_vector():
+    before = valid_smoke_state()
+    state = copy.deepcopy(before)
+    state["payload_schema"]["source_type"]["points"] = 4
+    state["segment_evidence"] = lm.segment_index_evidence(
+        segment_telemetry([2, 0], [2, 2]), "test", 2, 2, 4)
+    assert lm.smoke_errors(state, before, observe_restart_counter=True) == []
+    state["filtered_ids"]["document"] = []
+    state["points"][0]["vector"] = [0, 1, 0, 0]
+    assert lm.smoke_errors(state, before, observe_restart_counter=True) == [
+        "filtered point identities", "point identities, vectors or payloads"]

@@ -78,7 +78,12 @@ def verify_paused_source_type(info: dict, expected: int, original_config: dict, 
     require(info["config"] == paused_config, "Unexpected config after interrupted first index")
     require(info["status"] in {"green", "yellow", "grey"} and info["optimizer_status"] == "ok",
             "Collection unhealthy after interrupted first index")
-    require(info["points_count"] == expected, "Point count changed after interruption")
+    reported = info["points_count"]
+    require(type(reported) is int and reported >= 0
+            and (observe_counter_overcount or reported == expected),
+            "Point count changed after interruption")
+    # Observation path independently requires exact Count API + PostgreSQL.
+    # A reported-count discrepancy is journaled and blocks certification.
     schema = info["payload_schema"]
     require(set(schema) <= {"source_type"}, "Unexpected payload indexes after interruption")
     if "source_type" in schema:

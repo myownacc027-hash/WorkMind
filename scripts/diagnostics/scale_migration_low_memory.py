@@ -257,8 +257,9 @@ def segment_index_evidence(telemetry: dict, collection: str, expected: int,
                            segments_count: int, aggregate: int) -> dict:
     """Check segment-local schemas, not just the union of collection schemas.
 
-    The reported index counter can overcount after restart. Never equate
-    an overcount to verified completeness; report it as an anomaly.
+    Segment/collection counters are diagnostic after restart, not proof
+    of physical coverage. Missing or wrong schemas are structural failures.
+    Every numerical discrepancy is retained and prevents live certification.
     """
     collections = telemetry["collections"]["collections"]
     p.require(len(collections) == 1 and collections[0]["id"] == collection,
@@ -270,8 +271,11 @@ def segment_index_evidence(telemetry: dict, collection: str, expected: int,
     segments = shards[0]["local"]["segments"]
     p.require(len(segments) == segments_count and segments_count > 0,
               "Telemetry segment inventory mismatch")
+    p.require(type(aggregate) is int and aggregate >= 0,
+              "Invalid collection index counter")
     rows = []
-    for segment in segments:
+    issues = []
+    for number, segment in enumerate(segments):
         info = segment["info"]
         points = info["num_points"]
         p.require(type(points) is int and points >= 0, "Invalid segment point count")
@@ -284,17 +288,27 @@ def segment_index_evidence(telemetry: dict, collection: str, expected: int,
         else:
             p.require(field["data_type"] == "keyword", "Wrong segment source_type index type")
             indexed = field["points"]
-            p.require(type(indexed) is int and indexed >= points,
-                      "Segment reports incomplete source_type coverage")
-            p.require(points > 0 or indexed == 0, "Empty segment reports indexed points")
+            p.require(type(indexed) is int and indexed >= 0,
+                      "Invalid segment index counter")
+        if indexed != points:
+            issues.append({"kind": "segment_index_count", "segment": number,
+                           "points": points, "reported_indexed": indexed})
         rows.append({"points": points, "reported_indexed": indexed,
                      "index_present": field is not None})
-    p.require(sum(row["points"] for row in rows) == expected,
-              "Segment point counts differ from exact collection count")
-    p.require(sum(row["reported_indexed"] for row in rows) == aggregate,
-              "Segment index counters differ from collection counter")
+    total_points = sum(row["points"] for row in rows)
+    total_indexed = sum(row["reported_indexed"] for row in rows)
+    if total_points != expected:
+        issues.append({"kind": "segment_point_total", "reported": total_points,
+                       "expected_exact": expected})
+    if total_indexed != aggregate:
+        issues.append({"kind": "segment_index_total", "reported": total_indexed,
+                       "collection_counter": aggregate})
+    if aggregate != expected:
+        issues.append({"kind": "collection_index_count", "reported": aggregate,
+                       "expected_exact": expected})
     return {"segments": rows, "reported_indexed": aggregate,
-            "counter_overcount": aggregate > expected}
+            "counter_overcount": aggregate > expected,
+            "counter_anomaly": bool(issues), "counter_issues": issues}
 
 
 def read_segment_evidence(base: str, collection: str, expected: int,
@@ -372,12 +386,14 @@ def smoke_errors(state: dict, reference: dict | None = None, *,
     field = schema.get("source_type", {})
     if set(schema) != {"source_type"} or field.get("data_type") != "keyword":
         errors.append("payload index schema")
-    # Accept only the observed 2 -> 4 restart counter behavior in this
-    # two-point synthetic control. Real collections use segment evidence
-    # and a separate, non-authorizing observation outcome.
-    allowed_counters = {2, 4} if observe_restart_counter else {2}
-    if type(field.get("points")) is not int or field["points"] not in allowed_counters:
+    # Creation must report full coverage. After restart the numerical
+    # counter is diagnostic, not an invariant of the persisted data.
+    counter = field.get("points")
+    if (type(counter) is not int or counter < 0
+            or (not observe_restart_counter and counter != 2)):
         errors.append("payload index coverage")
+    if not observe_restart_counter and state.get("segment_evidence", {}).get("counter_anomaly"):
+        errors.append("initial segment counter anomaly")
     # GET collection reports approximate counts. Exact API counts, point
     # identities, payloads and vectors are the authoritative data checks here.
     if state["exact_count"] != 2:
@@ -463,11 +479,12 @@ def smoke(image: str) -> None:
         low_errors = smoke_errors(low, ordinary, observe_restart_counter=True)
         counters = [state["payload_schema"]["source_type"]["points"]
                     for state in (initial, ordinary, low)]
-        if counters[1] != counters[2]:
-            low_errors.append("low-memory counter differs from ordinary restart")
         p.say("SMOKE INDEX COUNTERS: " + json.dumps(counters))
-        if counters == [2, 4, 4]:
-            p.say("SMOKE INDEX COUNTER ANOMALY: REPRODUCED ON BOTH RESTARTS")
+        if (ordinary["segment_evidence"]["counter_anomaly"]
+                or low["segment_evidence"]["counter_anomaly"]):
+            p.say("SMOKE INDEX COUNTER ANOMALY: DIAGNOSTIC ONLY AFTER RESTART")
+        # No required numeric pattern (2/4 or equal across starts). The
+        # complete synthetic point set and exact filtered IDs are checked.
         persisted_errors = (
             differing_paths(original_persisted, ordinary_persisted, "persisted.normal")
             + differing_paths(ordinary_persisted, low_persisted, "persisted.low_memory")
@@ -622,7 +639,13 @@ def main() -> None:
                                     observe_counter_overcount=True)
         a.require_idle()
         evidence = read_segment_evidence(p.SOURCE, p.COLLECTION, expected, info)
-        counter_anomaly = evidence["counter_overcount"]
+        if info["points_count"] != expected:
+            evidence["counter_issues"].append({
+                "kind": "collection_reported_point_count",
+                "reported": info["points_count"], "expected_exact": expected,
+            })
+            evidence["counter_anomaly"] = True
+        counter_anomaly = evidence["counter_anomaly"]
         if not counter_anomaly:
             m.verify_indexes(info, expected, ("source_type",))
         p.say("LIVE SOURCE_TYPE SEGMENT EVIDENCE: " + json.dumps(evidence))
