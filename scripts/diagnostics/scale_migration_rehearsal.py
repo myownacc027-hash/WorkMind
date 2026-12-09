@@ -113,7 +113,8 @@ def pg_query(sql: str, timeout: int = 120) -> str:
     )
 
 
-def preflight(root: Path, vhdx: Path, expected: int, backup: Path) -> dict:
+def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
+              *, paused_baseline: dict | None = None) -> dict:
     p.require(vhdx.is_file() and vhdx.suffix.lower() == ".vhdx",
               "Exact Docker VHDX file required")
     p.require(vhdx.drive.upper() != root.drive.upper(), "Expected distinct data drive")
@@ -135,10 +136,15 @@ def preflight(root: Path, vhdx: Path, expected: int, backup: Path) -> dict:
     p.require([c["name"] for c in collections] == [p.COLLECTION],
               "Unexpected live collection inventory")
     info = live_read("/collections/" + p.COLLECTION)
-    m.verify_baseline(info, expected)
+    if paused_baseline is None:
+        m.verify_baseline(info, expected)
+    else:
+        m.verify_paused_source_type(info, expected, paused_baseline)
     progress = live_read("/collections/" + p.COLLECTION + "/optimizations")
-    p.require(not progress["running"] and progress["summary"]["queued_optimizations"] == 0,
-              "Existing optimization not idle")
+    p.require(not progress["running"], "Existing optimization not idle")
+    if paused_baseline is None:
+        p.require(progress["summary"]["queued_optimizations"] == 0,
+                  "Existing optimization queued")
     components = live_read("/collections/" + p.COLLECTION + "/memory")
     p.say("LIVE COLLECTION MEMORY: " + json.dumps(components))
     p.require(exact_count(p.SOURCE, live=True) == expected, "Exact Qdrant count mismatch")
