@@ -204,6 +204,7 @@ def isolated(image: str):
             "--cpus", "2", "--pids-limit", "128",
             "--log-driver", "local", "--log-opt", "max-size=1m",
             "--log-opt", "max-file=1",
+            "--log-opt", "compress=false",
             "--tmpfs", "/qdrant/storage:rw,size=768m",
             "--tmpfs", "/qdrant/snapshots:rw,size=16m",
             "--tmpfs", "/tmp:rw,size=32m",
