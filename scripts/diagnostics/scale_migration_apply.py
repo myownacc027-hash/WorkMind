@@ -238,14 +238,54 @@ def write_operation(watch: Watchdog, event: str, method: str, path: str,
     # A timeout may mean the server applied the operation. Never retry
     # a write automatically; failure triggers a stop and manual reconciliation.
     reply = p.http(p.SOURCE + path, method, body, timeout=7200)
+    # Persist the actual reply before interpreting it or checking the watchdog.
+    watch.journal.add("operation_response", operation=event, result=reply.get("result"),
+                      response_status=reply.get("status"), response_time=reply.get("time"))
     watch.check()
     p.require(reply.get("status") == "ok", "Mutation result uncertain")
     if method == "PATCH":
         p.require(reply.get("result") is True, "PATCH not acknowledged")
     else:
-        p.require(reply.get("result", {}).get("status") == "completed",
-                  "Index operation not completed")
-    watch.journal.add("operation_response", operation=event, result=reply.get("result"))
+        result = reply.get("result")
+        p.require(isinstance(result, dict), "Index operation result missing")
+        status = result.get("status")
+        p.require(status in {"completed", "acknowledged", "wait_timeout"},
+                  f"Unexpected index operation status: {status!r}")
+        p.say(f"INDEX RESPONSE: {event}: {status}; verifying actual index")
+        # Acknowledged and wait_timeout are not success certificates.
+        # The caller MUST verify the complete index, even for completed.
+
+
+def wait_index_verified(watch: Watchdog, field: str, expected: int,
+                        *, timeout_seconds: int = 7200) -> None:
+    p.require(field in m.REQUIRED_FIELDS, "Unexpected index field")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        watch.check()
+        info = read_info()
+        p.require(info["status"] != "red" and info["optimizer_status"] == "ok",
+                  "Collection unhealthy during index creation")
+        p.require(info["points_count"] == expected, "Point count changed")
+        p.require(info["config"]["optimizer_config"]["max_optimization_threads"] == 0,
+                  "Optimizer was not paused")
+        p.require(not optimizations()["running"], "Unexpected active optimization")
+        schema = info["payload_schema"].get(field)
+        if schema is not None:
+            p.require(schema["data_type"] == "keyword", f"Wrong index type: {field}")
+            points = schema["points"]
+            p.require(type(points) is int and 0 <= points <= expected,
+                      f"Invalid indexed point count: {field}")
+            if points == expected:
+                m.verify_indexes(info, expected, (field,))
+                watch.check()
+                return
+        else:
+            points = 0
+        p.say(f"INDEX WAIT: {field}: {points}/{expected}")
+        watch.journal.add("index_progress", field=field, points=points, expected=expected)
+        if watch.stopped.wait(20):
+            watch.check()
+    raise RuntimeError(f"Index verification deadline exceeded: {field}")
 
 
 def checkpoint_report(report: Path, live: dict) -> dict:
@@ -403,7 +443,7 @@ def main() -> None:
         for field in m.REQUIRED_FIELDS:
             write_operation(watch, "index_" + field, "PUT",
                             COLLECTION_PATH + "/index?wait=true", m.payload_index(field))
-            m.verify_indexes(read_info(), args.expected_points, (field,))
+            wait_index_verified(watch, field, args.expected_points)
             require_idle()
             journal.add("operation_verified", operation="index_" + field)
             p.say("INDEX VERIFIED: " + field)
