@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import time
+import uuid
 from pathlib import Path
 
 from scripts.diagnostics import quantization_pilot as p
@@ -203,7 +204,7 @@ def optimization(base: str) -> dict:
     return p.qdrant(base, p.test_path("/optimizations"))
 
 
-def wait_ready(base: str, n: int, *, target: bool) -> dict:
+def wait_ready(base: str, n: int, *, target: bool, disk_profile: bool = False) -> dict:
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         info = test_info(base)
@@ -215,7 +216,7 @@ def wait_ready(base: str, n: int, *, target: bool) -> dict:
                 and progress["summary"]["queued_optimizations"] == 0
                 and info["indexed_vectors_count"] >= int(n * 0.9)):
             if target:
-                m.verify_target(info, n, jobs=1, smoke=True)
+                m.verify_target(info, n, jobs=1, smoke=True, disk_profile=disk_profile)
             return info
         p.say(f"TEST OPTIMIZING: {info['status']} "
               f"queued={progress['summary']['queued_optimizations']}")
@@ -223,14 +224,14 @@ def wait_ready(base: str, n: int, *, target: bool) -> dict:
     raise RuntimeError("Test optimizer convergence deadline exceeded")
 
 
-def rehearsal() -> dict:
+def rehearsal(*, disk_profile: bool = False) -> dict:
     image = p.docker("inspect", p.LIVE_CONTAINER, "--format", "{{.Image}}")
     volumes = json.loads(p.docker("image", "inspect", image,
                                   "--format", "{{json .Config.Volumes}}")) or {}
     p.require(set(volumes) <= {"/qdrant/storage", "/qdrant/snapshots", "/tmp"},
               "Image declares unexpected volumes")
     n = 12000
-    with p.isolated(image) as (container, base):
+    with p.isolated(image, memory_container="workmind-postgres" if disk_profile else p.LIVE_CONTAINER) as (container, base):
         p.qdrant(base, p.test_path(), "PUT", {
             "vectors": {"size": 384, "distance": "Cosine", "on_disk": False},
             "on_disk_payload": True,
@@ -247,7 +248,7 @@ def rehearsal() -> dict:
             for i in range(start, min(start + p.PAGE, n)):
                 v = [rng.uniform(-1, 1) for _ in range(384)]
                 payload = {"source_type": "email" if i % 5 == 0 else "attachment",
-                           "source_id": str(i // 10)}
+                           "source_id": str(uuid.UUID(int=i // 10 + 1)) if disk_profile else str(i // 10)}
                 batch.append({"id": i, "vector": v, "payload": payload})
                 if i < 10:
                     anchors[i] = payload
@@ -264,16 +265,19 @@ def rehearsal() -> dict:
         p.require(not optimization(base)["running"], "Optimizer still running")
         p.say("TEST PAUSE: PASS")
         for field in m.REQUIRED_FIELDS:
-            p.qdrant(base, p.test_path("/index?wait=true"), "PUT", m.payload_index(field))
-            m.verify_indexes(test_info(base), n, (field,))
+            response = p.qdrant(base, p.test_path("/index?wait=true"), "PUT",
+                                m.payload_index(field, disk_profile=disk_profile))
+            if disk_profile:
+                p.require(response["status"] == "completed", "Test index operation incomplete")
+            m.verify_indexes(test_info(base), n, (field,), disk_profile=disk_profile)
             p.require(not optimization(base)["running"], "Unexpected optimization")
             p.say("TEST INDEX: " + field + " PASS")
-        p.qdrant(base, p.test_path(), "PATCH", m.migration_patch(smoke=True))
-        m.verify_target(test_info(base), n, jobs=0, smoke=True)
+        p.qdrant(base, p.test_path(), "PATCH", m.migration_patch(smoke=True, disk_profile=disk_profile))
+        m.verify_target(test_info(base), n, jobs=0, smoke=True, disk_profile=disk_profile)
         p.require(not optimization(base)["running"], "Unexpected active optimization")
         p.say("TEST TARGET PATCH: PASS")
         p.qdrant(base, p.test_path(), "PATCH", m.optimizer_patch(1))
-        after = wait_ready(base, n, target=True)
+        after = wait_ready(base, n, target=True, disk_profile=disk_profile)
         p.require(exact_count(base) == n, "Test final count mismatch")
         new = p.qdrant(base, p.test_path("/points"), "POST", sample_body)
         old_by_id = {r["id"]: r for r in old}
@@ -298,11 +302,41 @@ def rehearsal() -> dict:
                       for r in result), "Test filter mismatch")
         mem = p.qdrant(base, p.test_path("/memory"))
         p.say("TEST MEMORY: " + json.dumps(mem))
+        extra = {}
+        if disk_profile:
+            evidence = m.verify_disk_quantization(mem, n, smoke=True)
+            p.say("TEST DISK MEMORY EVIDENCE: " + json.dumps(evidence))
+            # Two groups of ten points contain exactly four email chunks.
+            ids = [str(uuid.UUID(int=i)) for i in (1, 2)]
+            metadata = {"must": [
+                {"key": "source_type", "match": {"value": "email"}},
+                {"key": "source_id", "match": {"any": ids}},
+            ]}
+            found = p.qdrant(base, p.test_path("/points/count"), "POST",
+                              {"exact": True, "filter": metadata})
+            p.require(found["count"] == 4, "MatchAny exact filtered count mismatch")
+            expected_ids = {0, 5, 10, 15}
+            body = {"query": old[0]["vector"], "limit": 4,
+                    "filter": metadata, "with_payload": True, "with_vector": False}
+            exact = p.qdrant(base, p.test_path("/points/query"), "POST", {
+                **body, "params": {"exact": True, "quantization": {"ignore": True}},
+            })["points"]
+            approx = p.qdrant(base, p.test_path("/points/query"), "POST", {
+                **body, "params": m.search_params(),
+            })["points"]
+            for result_set in (exact, approx):
+                p.require(len(result_set) == 4 and {row["id"] for row in result_set} == expected_ids
+                          and all(row["payload"]["source_type"] == "email"
+                                  and row["payload"]["source_id"] in ids for row in result_set),
+                          "MatchAny filtered query mismatch")
+            extra = {"disk_quantization_storage": "pass", "disk_memory_evidence": evidence,
+                     "match_any": "pass"}
+            p.say("TEST DISK INT8 + MATCHANY: PASS")
         p.say("MIGRATION REHEARSAL: PASS")
         return {"points": n, "before_config": before["config"],
                 "after_config": after["config"], "optimizer": optimization(base),
                 "memory": mem, "resources": p.resources(container),
-                "preserved_original_vectors": len(anchors), "filtered_search": "pass"}
+                "preserved_original_vectors": len(anchors), "filtered_search": "pass", **extra}
 
 
 def main() -> None:

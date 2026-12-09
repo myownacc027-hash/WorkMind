@@ -21,13 +21,13 @@ def optimizer_patch(jobs: int) -> dict:
     return {"optimizers_config": {"max_optimization_threads": jobs}}
 
 
-def migration_patch(*, smoke: bool = False) -> dict:
+def migration_patch(*, smoke: bool = False, disk_profile: bool = False) -> dict:
     # Keep indexing disabled until both payload indexes and all target
     # settings have been verified. Use the unnamed vector selector.
     return {
         "vectors": {"": {"on_disk": True}},
         "quantization_config": {
-            "scalar": {"type": "int8", "quantile": QUANTILE, "always_ram": True},
+            "scalar": {"type": "int8", "quantile": QUANTILE, "always_ram": not disk_profile},
         },
         "hnsw_config": {"max_indexing_threads": INDEX_THREADS},
         "optimizers_config": {
@@ -38,10 +38,11 @@ def migration_patch(*, smoke: bool = False) -> dict:
     }
 
 
-def payload_index(field: str) -> dict:
+def payload_index(field: str, *, disk_profile: bool = False) -> dict:
     if field not in REQUIRED_FIELDS:
         raise ValueError("Unexpected payload index")
-    return {"field_name": field, "field_schema": "keyword"}
+    schema = {"type": "keyword", "on_disk": True} if disk_profile and field == "source_id" else "keyword"
+    return {"field_name": field, "field_schema": schema}
 
 
 def require(ok: bool, message: str) -> None:
@@ -95,21 +96,27 @@ def verify_paused_source_type(info: dict, expected: int, original_config: dict, 
         # Observation-only flag is NOT sufficient to verify index completeness.
         # All existing migration paths retain the strict default.
 
-def verify_indexes(info: dict, expected: int, fields=REQUIRED_FIELDS) -> None:
+def verify_indexes(info: dict, expected: int, fields=REQUIRED_FIELDS, *,
+                   disk_profile: bool = False) -> None:
     schema = info["payload_schema"]
     for field in fields:
         require(field in schema, f"Payload index absent: {field}")
         require(schema[field]["data_type"] == "keyword", f"Wrong index type: {field}")
         require(schema[field]["points"] == expected, f"Incomplete payload index: {field}")
+        if disk_profile and field == "source_id":
+            params = schema[field].get("params") or {}
+            require(params.get("type") == "keyword" and params.get("on_disk") is True,
+                    "source_id disk index configuration mismatch")
 
 
-def verify_target(info: dict, expected: int, *, jobs: int, smoke: bool = False) -> None:
+def verify_target(info: dict, expected: int, *, jobs: int, smoke: bool = False,
+                  disk_profile: bool = False) -> None:
     cfg = info["config"]
     v = cfg["params"]["vectors"]
     require(v["size"] == 384 and v["distance"].lower() == "cosine"
             and v["on_disk"] is True, "Original-vector storage mismatch")
     scalar = cfg["quantization_config"]["scalar"]
-    require(scalar["type"] == "int8" and scalar["always_ram"] is True
+    require(scalar["type"] == "int8" and scalar["always_ram"] is (not disk_profile)
             and math.isclose(scalar["quantile"], QUANTILE, abs_tol=1e-6),
             "Quantization configuration mismatch")
     hnsw = cfg["hnsw_config"]
@@ -124,7 +131,40 @@ def verify_target(info: dict, expected: int, *, jobs: int, smoke: bool = False) 
     require(opt["default_segment_number"] == (2 if smoke else TARGET_SEGMENTS),
             "Segment count target mismatch")
     require(cfg["params"]["on_disk_payload"] is True, "Payload storage changed")
-    verify_indexes(info, expected)
+    verify_indexes(info, expected, disk_profile=disk_profile)
+
+
+def disk_memory_evidence(memory: dict, expected: int) -> dict:
+    """Return storage byte proxies; never treat them as per-point proof."""
+    require(type(expected) is int and expected > 0, "Invalid expected count")
+    vectors = memory["vectors"]
+    require(len(vectors) == 1 and vectors[0]["name"] == "", "Unexpected vector memory inventory")
+    v = vectors[0]
+    q = v.get("quantized") or {}
+    raw = expected * 384
+    for component in (v["storage"], q):
+        for key in ("disk_bytes", "ram_bytes", "expected_cache_bytes"):
+            value = component.get(key)
+            require(type(value) is int and value >= 0, "Missing/invalid memory metric: " + key)
+    return {
+        "int8_disk_bytes_per_expected_raw_byte": q["disk_bytes"] / raw,
+        "int8_resident_and_warm_cache_ratio": (q["ram_bytes"] + q["expected_cache_bytes"]) / raw,
+        "float32_warm_cache_ratio": v["storage"]["expected_cache_bytes"] / (raw * 4),
+    }
+
+
+def verify_disk_quantization(memory: dict, expected: int, *, smoke: bool = False) -> dict:
+    evidence = disk_memory_evidence(memory, expected)
+    # Match the existing synthetic convergence allowance (>=90% indexed);
+    # production needs >=99%. Disk bytes alone do not prove RAM placement.
+    minimum = 0.90 if smoke else 0.99
+    require(evidence["int8_disk_bytes_per_expected_raw_byte"] >= minimum,
+            "INT8 disk coverage proxy below threshold")
+    require(evidence["int8_resident_and_warm_cache_ratio"] <= 0.10,
+            "INT8 unexpectedly resident or configured for warm cache")
+    require(evidence["float32_warm_cache_ratio"] <= (0.10 if smoke else 0.01),
+            "Too many Float32 vectors still require warm cache")
+    return evidence
 
 
 def search_params() -> dict:

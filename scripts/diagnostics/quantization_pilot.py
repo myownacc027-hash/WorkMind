@@ -125,8 +125,9 @@ def vector(value: Any) -> array.array:
 Record = tuple[array.array, str, str]
 
 
-def memory_available() -> int:
-    lines = docker("exec", LIVE_CONTAINER, "cat", "/proc/meminfo").splitlines()
+def memory_available(container: str = LIVE_CONTAINER) -> int:
+    require(container in {LIVE_CONTAINER, "workmind-postgres"}, "Unexpected memory probe container")
+    lines = docker("exec", container, "cat", "/proc/meminfo").splitlines()
     values = {line.split(":")[0]: line.split()[1] for line in lines if ":" in line}
     return int(values["MemAvailable"]) * 1024
 
@@ -202,8 +203,8 @@ def query_vectors(queries=QUERIES) -> dict[str, array.array]:
 
 
 @contextlib.contextmanager
-def isolated(image: str):
-    require(memory_available() >= 2 * 1024**3,
+def isolated(image: str, *, memory_container: str = LIVE_CONTAINER):
+    require(memory_available(memory_container) >= 2 * 1024**3,
             "Less than 2 GiB WSL MemAvailable; stop pilot, do not change production")
     token = uuid.uuid4().hex
     name = "workmind-scale-pilot-" + token[:12]

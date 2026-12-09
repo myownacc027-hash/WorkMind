@@ -203,3 +203,34 @@ kept intact and hashed; the continuation has a separate exclusive journal
 `search-scale-live-migration-resume-source-type.jsonl`. This is a narrow
 recovery path, not a general restart/resume implementation. The new
 tests and full-scale recovery have not yet been executed.
+
+
+## Recovery milestone and proposed bounded-memory disk profile
+
+The WSL12 recovery completed with 26,608,884 exact points, full source_type
+coverage across 21 segments, a successful 500-point sample check against
+PostgreSQL, and a confirmed stopped original container. The fourth journal
+records that continuation is NOT authorized. Host RAM stabilized after the
+Linux page cache grew to about 9.5 GiB; swap remained unused.
+The earlier 20 GiB WSL / resident INT8 proposal is no longer the candidate
+for this machine: INT8 alone needs approximately 9.52 GiB of pinned memory.
+Keep WSL12 and the successful recovery configuration for maintenance.
+
+The new opt-in disk profile retains scalar INT8, quantile .99, original
+Float32 on_disk=true, HNSW and optimizer settings, the existing source_type
+index, and the original keyword matching semantics. It proposes
+source_id field_schema={"type":"keyword","on_disk":true}, and INT8
+always_ram=false. The previous request bodies, journal-bound target, and
+legacy validators are unchanged by default. Disk coverage proxies replace
+resident-byte proxies only when the new profile is explicitly selected.
+
+Use run_scale_migration_disk_rehearsal.ps1 with the usual explicit paths,
+-RehearsalReport and the known fourth journal -RecoverySha256.
+The isolated entrypoint validates all four journals and the stopped original
+container/config, and runs the existing 12,000-point synthetic API rehearsal
+with the new profile. It exercises MatchAny on canonical UUID strings, exact
+filtered count, rescored search, original vector preservation and memory
+placement proxies. It does NOT start live Qdrant, mutate the live collection,
+or authorize production apply. The test container is tmpfs-backed and RAM-bounded;
+results are not an SSD or full-scale latency measurement. A new continuation
+controller and independent full-size search acceptance remain necessary.

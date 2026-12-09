@@ -125,3 +125,79 @@ def test_resource_guard_warns_then_stops():
     pressure = replace(base, guest_available=GIB//2)
     assert assess(pressure, base, consecutive_guest_low=2)["ok"]
     assert not assess(pressure, base, consecutive_guest_low=3)["ok"]
+
+
+
+def disk_target():
+    info = target()
+    info["config"]["quantization_config"] = m.migration_patch(disk_profile=True)["quantization_config"]
+    info["payload_schema"]["source_id"]["params"] = {"type": "keyword", "on_disk": True}
+    return info
+
+
+def test_disk_profile_preserves_legacy_and_other_settings():
+    original = m.migration_patch()
+    revised = m.migration_patch(disk_profile=True)
+    assert original["quantization_config"]["scalar"]["always_ram"] is True
+    assert revised["quantization_config"]["scalar"]["always_ram"] is False
+    revised["quantization_config"]["scalar"]["always_ram"] = True
+    assert revised == original
+    assert m.payload_index("source_id") == {"field_name": "source_id", "field_schema": "keyword"}
+    assert m.payload_index("source_id", disk_profile=True) == {
+        "field_name": "source_id", "field_schema": {"type": "keyword", "on_disk": True}}
+    assert m.payload_index("source_type", disk_profile=True) == m.payload_index("source_type")
+
+
+@pytest.mark.parametrize("change", ["index", "placement", "quantization", "original", "optimizer"])
+def test_disk_target_requires_both_indexes_and_placement(change):
+    info = disk_target()
+    m.verify_target(info, 100, jobs=1, disk_profile=True)
+    with pytest.raises(RuntimeError):
+        m.verify_target(info, 100, jobs=1)
+    if change == "index":
+        info["payload_schema"]["source_id"]["points"] = 99
+    elif change == "placement":
+        info["payload_schema"]["source_id"]["params"]["on_disk"] = False
+    elif change == "quantization":
+        info["config"]["quantization_config"]["scalar"]["always_ram"] = True
+    elif change == "original":
+        info["config"]["params"]["vectors"]["on_disk"] = False
+    else:
+        info["config"]["optimizer_config"]["max_optimization_threads"] = 2
+    with pytest.raises(RuntimeError):
+        m.verify_target(info, 100, jobs=1, disk_profile=True)
+
+
+def disk_memory():
+    return {"vectors": [{"name": "",
+                         "storage": {"disk_bytes": 100*384*4, "ram_bytes": 0, "expected_cache_bytes": 0},
+                         "quantized": {"disk_bytes": 100*384, "ram_bytes": 0, "expected_cache_bytes": 0}}]}
+
+
+@pytest.mark.parametrize("change", ["coverage", "resident", "warm", "original_warm", "missing", "negative"])
+def test_disk_coverage_proxy_is_not_just_backing_files(change):
+    mem = disk_memory()
+    m.verify_disk_quantization(mem, 100)
+    v = mem["vectors"][0]
+    if change == "coverage":
+        v["quantized"]["disk_bytes"] = 98*384
+    elif change == "resident":
+        v["quantized"]["ram_bytes"] = 100*384
+    elif change == "warm":
+        v["quantized"]["expected_cache_bytes"] = 100*384
+    elif change == "original_warm":
+        v["storage"]["expected_cache_bytes"] = 100*384*4
+    elif change == "missing":
+        del v["quantized"]["ram_bytes"]
+    else:
+        v["quantized"]["ram_bytes"] = -1
+    with pytest.raises(RuntimeError):
+        m.verify_disk_quantization(mem, 100)
+
+
+def test_smoke_proxy_does_not_weaken_full_scale_threshold():
+    mem = disk_memory()
+    mem["vectors"][0]["quantized"]["disk_bytes"] = 95*384
+    m.verify_disk_quantization(mem, 100, smoke=True)
+    with pytest.raises(RuntimeError, match="coverage"):
+        m.verify_disk_quantization(mem, 100)
