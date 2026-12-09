@@ -90,3 +90,35 @@ payload, index structures and existing CAS remain. Ext4 may reuse freed
 blocks while the host VHDX does not shrink automatically. No actual
 migration runner/apply step has been executed or approved. Implement and
 test guards and exact version API before touching the collection.
+
+
+## Stage: preflight and API rehearsal
+
+The WSL cap change was completed and index-admin check reported 26,608,884
+matching points, zero count delta, missing points and payload mismatches.
+Actual WSL cap is 19.53 GiB, with 4 GiB swap.
+
+The branch now contains `scale_migration_config.py`,
+`scale_migration_rehearsal.py`, `scale_migration_guards.py`,
+`run_scale_migration_rehearsal.ps1` and tests. The rehearsal is strictly
+read-only on the production API. It validates the existing final checkpoint
+metadata and exact file sizes (does not rehash the large snapshot/dump),
+CAS dependency manifest hash and current DB/CAS counts; reads the live
+collection memory breakdown and optimizer state; and exercises pause,
+payload index creation, target PATCH and single optimizer activation on
+12,000 deterministic synthetic points in the existing bounded disposable
+Qdrant environment. Original sample vectors and payloads and filtered
+rescored search are checked after optimization. No production point data
+is copied. It compares live config and exact point count again at the end.
+
+Use the staged PowerShell runner with explicit project root, VHDX, checkpoint,
+report directory and expected points. On Windows with restricted execution
+policy, invoke the staged script via a new PowerShell process with
+`-NoProfile -ExecutionPolicy Bypass -File`; do not change persistent policy.
+New tests and actual rehearsal still need execution.
+
+The pure resource guard implements proposed disk/RAM/restart thresholds.
+The production write controller, durable journal, independent monitoring
+and safe stop/reconcile integration are not yet implemented. No live apply
+is available from this stage. A successful rehearsal is not a full-scale
+migration or search acceptance.
