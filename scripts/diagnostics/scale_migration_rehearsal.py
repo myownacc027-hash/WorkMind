@@ -72,7 +72,8 @@ def checkpoint_metadata(root: Path, expected: int) -> dict:
         "cas_dependency": str(base),
         "snapshot_size": q["snapshot_size"], "snapshot_sha256": q["snapshot_sha256"],
         "dump_size": pg["size"], "dump_sha256": pg["sha256"],
-        "cas_objects": cp["cas_objects"],
+        "cas_objects": cp["cas_objects"], "cas_bytes": cp["cas_bytes"],
+        "database_stats": cp["database_stats"], "git_commit": cp["git_commit"],
         "verification": "recorded hashes, exact sizes, dump header and base manifest hash",
         "limitation": "Large files not rehashed; prior verified backup, not full restore proof.",
     }
@@ -141,15 +142,35 @@ def preflight(root: Path, vhdx: Path, expected: int, backup: Path) -> dict:
     components = live_read("/collections/" + p.COLLECTION + "/memory")
     p.say("LIVE COLLECTION MEMORY: " + json.dumps(components))
     p.require(exact_count(p.SOURCE, live=True) == expected, "Exact Qdrant count mismatch")
-    indexed = int(pg_query("SELECT count(*) FROM document_chunks WHERE "
-                           "embedding_status='indexed' AND qdrant_point_id IS NOT NULL;"))
-    p.require(indexed == expected, "PostgreSQL index count mismatch")
-    unresolved = int(pg_query("SELECT count(*) FROM processing_jobs WHERE "
-                              "status IN ('pending','processing','error');"))
-    p.require(unresolved == 0, "Unresolved processing jobs exist")
+    counts = json.loads(pg_query(
+        "SELECT json_build_object('chunks',count(*),'indexed',count(*) FILTER "
+        "(WHERE embedding_status='indexed' AND qdrant_point_id IS NOT NULL)) "
+        "FROM document_chunks;"
+    ))
+    p.require(counts["indexed"] == expected, "PostgreSQL index count mismatch")
+    stats = json.loads(pg_query(
+        "SELECT json_build_object("
+        "'emails',(SELECT count(*) FROM email_messages),"
+        "'attachments',(SELECT count(*) FROM attachments),"
+        "'cas_objects',(SELECT count(*) FROM stored_objects),"
+        "'cas_bytes',(SELECT coalesce(sum(size_bytes),0) FROM stored_objects),"
+        "'unresolved',(SELECT count(*) FROM processing_jobs WHERE "
+        "status IN ('pending','processing','error')),"
+        "'alembic_revision',(SELECT version_num FROM alembic_version));"
+    ))
+    stats.update(counts)
+    p.require(stats["unresolved"] == 0, "Unresolved processing jobs exist")
+    for field in ("emails", "attachments", "chunks", "unresolved", "alembic_revision"):
+        p.require(str(stats[field]) == str(cp["database_stats"][field]),
+                  f"Checkpoint database statistics mismatch: {field}")
+    for field in ("cas_objects", "cas_bytes"):
+        p.require(int(stats[field]) == int(cp[field]),
+                  f"Checkpoint CAS statistics mismatch: {field}")
+    p.say("CHECKPOINT DATABASE COUNTS: PASS")
     p.say("LIVE PREFLIGHT: PASS")
     return {"backup": cp, "version": version, "before_config": info["config"],
-            "points": expected, "memory": components, "wsl_memory": mem,
+            "points": expected, "database_stats": stats,
+            "memory": components, "wsl_memory": mem,
             "vhdx_bytes": vhdx.stat().st_size,
             "system_free_bytes": shutil.disk_usage(root.anchor).free,
             "data_free_bytes": shutil.disk_usage(vhdx.anchor).free}
