@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from scripts.diagnostics import quantization_pilot as p
+from scripts.diagnostics import scale_migration_bounded as bounded
 from scripts.diagnostics import scale_migration_config as m
 from scripts.diagnostics import scale_migration_rehearsal as r
 from scripts.diagnostics.scale_migration_guards import GIB, ResourceSample, assess
@@ -51,7 +52,8 @@ def inspect_container(container: str) -> dict:
     return obj
 
 
-def resource_sample(root: Path, vhdx: Path, identity: str) -> ResourceSample:
+def resource_sample(root: Path, vhdx: Path, identity: str, *,
+                    guest_details: dict | None = None) -> ResourceSample:
     obj = inspect_container(identity)
     p.require(obj["Id"] == identity, "Qdrant container identity changed")
     state = obj["State"]
@@ -61,6 +63,8 @@ def resource_sample(root: Path, vhdx: Path, identity: str) -> ResourceSample:
         mem = {line.split(":")[0]: int(line.split()[1]) * 1024
                for line in lines.splitlines()
                if line.startswith(("MemAvailable:", "SwapFree:"))}
+        if guest_details is not None:
+            guest_details.update(bounded.parse_meminfo(lines))
     return ResourceSample(
         system_free=shutil.disk_usage(root.anchor).free,
         data_free=shutil.disk_usage(vhdx.anchor).free,
@@ -94,9 +98,11 @@ class Journal:
 
 class Watchdog:
     def __init__(self, root: Path, vhdx: Path, identity: str,
-                 baseline: ResourceSample, journal: Journal, stop_file: Path):
+                 baseline: ResourceSample, journal: Journal, stop_file: Path, *,
+                 capture_guest_details: bool = False):
         self.root, self.vhdx, self.identity = root, vhdx, identity
         self.baseline, self.journal, self.stop_file = baseline, journal, stop_file
+        self.capture_guest_details = capture_guest_details
         self.done = threading.Event()
         self.stopped = threading.Event()
         self.started_mutation = threading.Event()
@@ -157,7 +163,12 @@ class Watchdog:
                 self.halt("operator stop file")
                 return
             try:
-                s = resource_sample(self.root, self.vhdx, self.identity)
+                guest_details = {}
+                if self.capture_guest_details:
+                    s = resource_sample(self.root, self.vhdx, self.identity,
+                                        guest_details=guest_details)
+                else:
+                    s = resource_sample(self.root, self.vhdx, self.identity)
                 guest_low = guest_low + 1 if s.guest_available < GIB else 0
                 decision = assess(s, self.baseline, consecutive_guest_low=guest_low)
                 self.high_water["vhdx_bytes"] = max(self.high_water["vhdx_bytes"], s.vhdx_bytes)
@@ -165,7 +176,10 @@ class Watchdog:
                             "guest_available", "swap_free"):
                     self.high_water["min_" + key] = min(
                         self.high_water["min_" + key], getattr(s, key))
-                self.journal.add("resources", sample=vars(s), decision=decision)
+                detail = {"guest_memory": guest_details} if self.capture_guest_details else {}
+                self.journal.add("resources", sample=vars(s), decision=decision, **detail)
+                if self.capture_guest_details:
+                    p.say("GUEST MEMORY: " + json.dumps(guest_details))
                 p.say("RESOURCES: "
                       f"C={s.system_free/GIB:.2f}GiB D={s.data_free/GIB:.2f}GiB "
                       f"VHDX growth={decision['vhdx_growth_bytes']/GIB:.2f}GiB "

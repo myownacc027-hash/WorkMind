@@ -17,6 +17,7 @@ from pathlib import Path
 
 from scripts.diagnostics import quantization_pilot as p
 from scripts.diagnostics import scale_migration_config as m
+from scripts.diagnostics import scale_migration_bounded as bounded
 
 GIB = 1024**3
 
@@ -115,7 +116,8 @@ def pg_query(sql: str, timeout: int = 120) -> str:
 
 def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
               *, paused_baseline: dict | None = None,
-              observe_counter_overcount: bool = False) -> dict:
+              observe_counter_overcount: bool = False,
+              bounded_recovery: bool = False) -> dict:
     p.require(vhdx.is_file() and vhdx.suffix.lower() == ".vhdx",
               "Exact Docker VHDX file required")
     p.require(vhdx.drive.upper() != root.drive.upper(), "Expected distinct data drive")
@@ -127,7 +129,13 @@ def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
     mem = {line.split(":")[0]: int(line.split()[1]) * 1024
            for line in memory.splitlines()
            if line.startswith(("MemTotal:", "MemAvailable:", "SwapTotal:", "SwapFree:"))}
-    p.require(mem["MemTotal"] >= 19 * GIB, "WSL memory limit <19 GiB")
+    if bounded_recovery:
+        p.require(paused_baseline is not None and observe_counter_overcount,
+                  "12 GiB profile is restricted to observation-only paused recovery")
+        total = int(p.docker("info", "--format", "{{.MemTotal}}", timeout=30))
+        bounded.verify_guest_capacity(total, mem)
+    else:
+        p.require(mem["MemTotal"] >= 19 * GIB, "WSL memory limit <19 GiB")
     p.require(mem["MemAvailable"] >= 2 * GIB, "WSL memory available <2 GiB")
     ports = p.docker("port", p.LIVE_CONTAINER, "6333/tcp")
     p.require("127.0.0.1:6333" in ports.splitlines(), "Unexpected live port")

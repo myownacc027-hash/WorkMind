@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 
 from scripts.diagnostics import scale_migration_apply as a
+from scripts.diagnostics import scale_migration_bounded as bounded
 from scripts.diagnostics import scale_migration_config as m
 from scripts.diagnostics import scale_migration_rehearsal as r
 from scripts.diagnostics import scale_migration_resume as prev
@@ -201,13 +202,30 @@ class FastGuard:
             self.done.wait(1)
 
 
-def check_headroom(root: Path, vhdx: Path, baseline: a.ResourceSample) -> None:
+def check_headroom(root: Path, vhdx: Path, baseline: a.ResourceSample, *,
+                   bounded_retry: bool = False) -> dict | None:
     sample = host_sample(root, vhdx, baseline)
     p.require(not host_critical(sample), "Original resource budget exceeded")
+    total = int(p.docker("info", "--format", "{{.MemTotal}}", timeout=30))
+    if bounded_retry:
+        p.require(p.docker("ps", "--format", "{{.Names}}").splitlines() ==
+                  ["workmind-postgres"], "Expected only the existing PostgreSQL container running")
+        pg = json.loads(p.docker("inspect", "workmind-postgres"))[0]
+        p.require(pg["State"]["Running"] and pg["State"]["Health"]["Status"] == "healthy",
+                  "PostgreSQL must be healthy")
+        mem = bounded.parse_meminfo(p.docker("exec", "workmind-postgres", "cat",
+                                             "/proc/meminfo", timeout=15))
+        # Sample host RAM again after the Docker calls, before authorizing start.
+        sample = host_sample(root, vhdx, baseline)
+        p.require(not host_critical(sample), "Original resource budget exceeded")
+        bounded.verify_launch_memory(sample["host_available"], total, mem)
+        evidence = {"docker_mem_total": total, "guest_memory": mem, **sample}
+        p.say("BOUNDED WSL PROFILE: PASS " + json.dumps(evidence))
+        return evidence
     # Extra launch headroom, not a relaxation of the original stop thresholds.
     p.require(sample["host_available"] >= 8*GIB, "Need >=8 GiB available host RAM before launch")
-    total = int(p.docker("info", "--format", "{{.MemTotal}}", timeout=30))
     p.require(total >= 19*GIB, "Original WSL memory requirement not met")
+    return None
 
 
 def wait_scratch(base: str, identity: str) -> None:
@@ -523,6 +541,8 @@ def main() -> None:
     for key in ("project-root", "vhdx", "checkpoint", "rehearsal-report", "journal-directory"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--expected-points", required=True, type=int)
+    parser.add_argument("--bounded-retry", action="store_true",
+                        help="One recovery-only retry after the confirmed third host-RAM stop")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--smoke", action="store_true")
     mode.add_argument("--apply", action="store_true")
@@ -530,7 +550,8 @@ def main() -> None:
     directory = args.journal_directory
     original = directory / a.JOURNAL_NAME
     second = directory / prev.RESUME_JOURNAL
-    target = directory / JOURNAL
+    third = directory / JOURNAL
+    target = directory / (bounded.JOURNAL if args.bounded_retry else JOURNAL)
     stop_file = directory / "search-scale-live-migration.stop"
     p.require(not target.exists() and not stop_file.exists(),
               "Existing recovery journal or stop request; no retry")
@@ -549,6 +570,13 @@ def main() -> None:
               "Exact separate Docker VHDX required")
     baseline = a.ResourceSample(**start["baseline"])
     identity = start["identity"]
+    prior = None
+    if args.bounded_retry:
+        prior = bounded.read_previous(third.read_bytes(), original_sha=original_digest,
+                                      resume_sha=second_digest, identity=identity,
+                                      expected=expected, baseline=vars(baseline),
+                                      checkpoint_sha=cp["checkpoint_manifest_sha256"],
+                                      local_sha=sha(LOCAL))
 
     def verify_unchanged() -> dict:
         p.require(sha(original.read_bytes()) == original_digest
@@ -556,15 +584,25 @@ def main() -> None:
                   and not stop_file.exists(), "Journal changed or stop requested")
         obj = a.inspect_container(identity)
         validate_container(obj, identity, baseline.restart_count)
+        if prior is not None:
+            p.require(sha(third.read_bytes()) == prior["sha256"],
+                      "Third journal changed")
+            bounded.verify_stopped_attempt(obj["State"], prior)
+            bounded.verify_config_inventory(config_inventory(identity), prior)
         return obj
 
     obj = verify_unchanged()
     files = config_inventory(identity)
-    require_no_local(files)
-    check_headroom(args.project_root, args.vhdx, baseline)
-    p.say("BOTH ORIGINAL JOURNALS: PASS")
+    if prior is None:
+        require_no_local(files)
+    else:
+        bounded.verify_config_inventory(files, prior)
+    check_headroom(args.project_root, args.vhdx, baseline,
+                   bounded_retry=args.bounded_retry)
+    p.say("ALL THREE ORIGINAL JOURNALS: PASS" if prior is not None else "BOTH ORIGINAL JOURNALS: PASS")
     p.say("CHECKPOINT METADATA: PASS (large files not rehashed)")
-    p.say("EXISTING CONTAINER AND CONFIG: PASS; local.yaml absent")
+    p.say("EXISTING CONTAINER AND CONFIG: PASS; local.yaml retained and verified"
+          if prior is not None else "EXISTING CONTAINER AND CONFIG: PASS; local.yaml absent")
     p.say("ORIGINAL RESOURCE LIMITS: PASS")
     if args.smoke or args.apply:
         smoke(obj["Image"])
@@ -575,14 +613,20 @@ def main() -> None:
     p.require(input("Type " + CONFIRMATION + " to proceed: ").strip() == CONFIRMATION,
               "Cancelled; no live changes")
     verify_unchanged()
-    check_headroom(args.project_root, args.vhdx, baseline)
+    launch_memory = check_headroom(args.project_root, args.vhdx, baseline,
+                                   bounded_retry=args.bounded_retry)
     p.require(config_inventory(identity) == files, "Original config changed")
     journal = a.Journal(target)
-    journal.add("recovery_start", original_sha256=original_digest,
+    extra = ({"prior_low_memory_sha256": prior["sha256"],
+              "memory_profile": "wsl12_recovery_only", "launch_memory": launch_memory}
+             if prior is not None else {})
+    journal.add("bounded_recovery_start" if prior is not None else "recovery_start",
+                original_sha256=original_digest,
                 resume_sha256=second_digest, identity=identity, expected=expected,
                 baseline=vars(baseline), checkpoint_manifest_sha256=cp["checkpoint_manifest_sha256"],
-                original_config_inventory=files, local_sha256=sha(LOCAL))
-    watch = a.Watchdog(args.project_root, args.vhdx, identity, baseline, journal, stop_file)
+                original_config_inventory=files, local_sha256=sha(LOCAL), **extra)
+    watch = a.Watchdog(args.project_root, args.vhdx, identity, baseline, journal, stop_file,
+                       capture_guest_details=args.bounded_retry)
     fast = FastGuard(watch)
     slow_started = False
     start_attempted = False
@@ -591,10 +635,18 @@ def main() -> None:
     try:
         fast.thread.start()
         watch.check()
-        write_local(identity, files, journal)
+        if prior is None:
+            write_local(identity, files, journal)
+        else:
+            bounded.verify_config_inventory(config_inventory(identity), prior)
+            journal.add("existing_local_config_verified", local_sha256=sha(LOCAL),
+                        prior_low_memory_sha256=prior["sha256"])
         verify_unchanged()
         watch.check()
-        check_headroom(args.project_root, args.vhdx, baseline)
+        launch_memory = check_headroom(args.project_root, args.vhdx, baseline,
+                                       bounded_retry=args.bounded_retry)
+        if prior is not None:
+            journal.add("bounded_launch_memory_verified", **launch_memory)
         journal.add("restart_intent", identity=identity)
         watch.started_mutation.set()
         start_attempted = True
@@ -619,7 +671,8 @@ def main() -> None:
                     payload_schema=info["payload_schema"], segments=info["segments_count"])
         fresh = r.preflight(args.project_root, args.vhdx, expected, args.checkpoint,
                             paused_baseline=live["before_config"],
-                            observe_counter_overcount=True)
+                            observe_counter_overcount=True,
+                            bounded_recovery=args.bounded_retry)
         p.require(fresh["database_stats"] == live["database_stats"],
                   "Database statistics changed")
         watch.check()

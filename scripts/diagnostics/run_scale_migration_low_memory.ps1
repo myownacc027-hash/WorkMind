@@ -13,7 +13,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $RehearsalReport,
     [switch] $Smoke,
-    [switch] $Apply
+    [switch] $Apply,
+    [switch] $BoundedRetry
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,7 +64,7 @@ try {
     $oldEncoding = $env:PYTHONIOENCODING
     try {
         $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
-        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py
+        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py
         if ($LASTEXITCODE -ne 0) {
             throw 'Migration tests failed'
         }
@@ -76,6 +77,7 @@ try {
             '--rehearsal-report', $RehearsalReport,
             '--journal-directory', $reportRoot
         )
+        if ($BoundedRetry) { $pilotArgs += "--bounded-retry" }
         if ($Smoke) { $pilotArgs += "--smoke" }
         if ($Apply) { $pilotArgs += "--apply" }
         & $python @pilotArgs
@@ -83,7 +85,9 @@ try {
             throw 'Migration controller failed. Inspect journal before any restart or retry.'
         }
         if ($Apply) {
-            Write-Host "JOURNAL: $(Join-Path $reportRoot 'search-scale-live-migration-low-memory-recovery.jsonl')" -ForegroundColor Green
+            $journalName = 'search-scale-live-migration-low-memory-recovery.jsonl'
+            if ($BoundedRetry) { $journalName = 'search-scale-live-migration-wsl12-recovery.jsonl' }
+            Write-Host "JOURNAL: $(Join-Path $reportRoot $journalName)" -ForegroundColor Green
         }
     } finally {
         $env:PYTHONIOENCODING = $oldEncoding
