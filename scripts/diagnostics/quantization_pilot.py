@@ -42,6 +42,18 @@ QUERIES = (
     ("stock", "расхождение остатков", "all"),
     ("report", "отчет о движении товаров", "attachment"),
 )
+REFINE_QUERIES = QUERIES + (
+    ("supplier", "согласование поставки на склад", "email"),
+    ("placement", "размещение товара в ячейках хранения", "all"),
+    ("picking", "отбор товаров по заданию", "attachment"),
+    ("shortage", "недостача товара при приемке", "all"),
+    ("equipment", "настройка терминалов сбора данных", "attachment"),
+    ("packing", "упаковка и проверка заказа", "all"),
+    ("recount", "пересчет складских остатков", "attachment"),
+    ("schedule", "график поставок и перевозок", "email"),
+    ("defect", "обработка брака и пересортицы", "attachment"),
+    ("integration", "обмен данными ERP и WMS", "all"),
+)
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -176,17 +188,17 @@ def sample(expected: int, n: int) -> dict[str, Record]:
     return records
 
 
-def query_vectors() -> dict[str, array.array]:
+def query_vectors(queries=QUERIES) -> dict[str, array.array]:
     base = "http://127.0.0.1:8765"
     health = http(base + "/health", timeout=10)
     require(health.get("status") == "ready" and health.get("model") == MODEL,
             "Expected embedding service is not ready")
     reply = http(base + "/embed", "POST",
-                 {"texts": [q[1] for q in QUERIES]}, timeout=30)
+                 {"texts": [q[1] for q in queries]}, timeout=30)
     require(reply.get("model") == MODEL, "Unexpected embedding model")
     values = reply["vectors"]
-    require(len(values) == len(QUERIES), "Unexpected embedding count")
-    return {q[0]: vector(v) for q, v in zip(QUERIES, values, strict=True)}
+    require(len(values) == len(queries), "Unexpected embedding count")
+    return {q[0]: vector(v) for q, v in zip(queries, values, strict=True)}
 
 
 @contextlib.contextmanager
@@ -271,7 +283,8 @@ def test_path(suffix: str = "") -> str:
     return "/collections/" + TEST_COLLECTION + suffix
 
 
-def build(base: str, records: dict[str, Record], quantized: bool) -> dict:
+def build(base: str, records: dict[str, Record], quantized: bool,
+          *, quantile: float = 0.99) -> dict:
     require(base.startswith("http://127.0.0.1:") and base != SOURCE,
             "Unsafe test endpoint")
     config: dict[str, Any] = {
@@ -288,7 +301,7 @@ def build(base: str, records: dict[str, Record], quantized: bool) -> dict:
     }
     if quantized:
         config["quantization_config"] = {
-            "scalar": {"type": "int8", "quantile": 0.99, "always_ram": True},
+            "scalar": {"type": "int8", "quantile": quantile, "always_ram": True},
         }
     qdrant(base, test_path(), "PUT", config)
     for field in ("source_type", "source_id"):
@@ -317,7 +330,8 @@ def build(base: str, records: dict[str, Record], quantized: bool) -> dict:
                     "Required sample indexes missing")
             if quantized:
                 scalar = info["config"]["quantization_config"]["scalar"]
-                require(scalar["type"] == "int8" and scalar["always_ram"] is True,
+                require(scalar["type"] == "int8" and scalar["always_ram"] is True
+                        and math.isclose(scalar["quantile"], quantile, abs_tol=1e-6),
                         "Quantization config not applied")
             say(f"TEST INDEX READY: {indexed}/{len(records)}")
             return info
@@ -328,12 +342,17 @@ def build(base: str, records: dict[str, Record], quantized: bool) -> dict:
 
 def search(base: str, v: array.array, source_type: str, *,
            limit: int, ef: int, exact: bool = False,
-           rescore: bool | None = None) -> tuple[list[dict], float]:
+           rescore: bool | None = None, oversampling: float = 2.0,
+           ignore_quantization: bool = False) -> tuple[list[dict], float]:
     params: dict[str, Any] = {"exact": exact, "hnsw_ef": ef}
-    if rescore is not None:
+    if ignore_quantization:
+        require(rescore is None, "Conflicting quantization options")
+        params["quantization"] = {"ignore": True}
+    elif rescore is not None:
         params["quantization"] = {"ignore": False, "rescore": rescore}
         if rescore:
-            params["quantization"]["oversampling"] = 2.0
+            require(1.0 <= oversampling <= 4.0, "Invalid oversampling")
+            params["quantization"]["oversampling"] = oversampling
     body: dict[str, Any] = {
         "query": list(v), "limit": limit, "params": params,
         "with_payload": False, "with_vector": False,
@@ -392,33 +411,63 @@ def aggregate(rows: list[dict]) -> dict:
     }
 
 
-def measure(base: str, records: dict[str, Record], vectors: dict,
-            references: dict, quantized: bool) -> dict:
-    variants = (
-        [("int8_128_90", 128, 90, False),
-         ("int8_128_90_rescore", 128, 90, True),
-         ("int8_256_90_rescore", 256, 90, True)]
-        if quantized else
-        [("float32_2048_250", 2048, 250, None),
-         ("float32_128_90", 128, 90, None)]
+def quality_gate(summary: dict) -> bool:
+    return all(
+        summary[f"tie_aware_recall@{k}"]["mean"] >= 0.95
+        and summary[f"tie_aware_recall@{k}"]["min"] >= 0.90
+        for k in (10, 30)
     )
+
+
+def measure(base: str, records: dict[str, Record], vectors: dict,
+            references: dict, quantized: bool, *, refine: bool = False) -> dict:
+    # Each tuple specifies name, ef, limit, rescore, oversampling and ignore.
+    if refine:
+        require(quantized, "Refinement requires quantized collection")
+        variants = [
+            ("original_2048_250_same_graph", 2048, 250, None, 2.0, True),
+            ("int8_256_90_r2", 256, 90, True, 2.0, False),
+            ("int8_512_90_r2", 512, 90, True, 2.0, False),
+            ("int8_1024_90_r2", 1024, 90, True, 2.0, False),
+            ("int8_1024_90_r4", 1024, 90, True, 4.0, False),
+            ("int8_1024_250_r2", 1024, 250, True, 2.0, False),
+            ("int8_2048_250_r2", 2048, 250, True, 2.0, False),
+        ]
+    elif quantized:
+        variants = [
+            ("int8_128_90", 128, 90, False, 2.0, False),
+            ("int8_128_90_rescore", 128, 90, True, 2.0, False),
+            ("int8_256_90_rescore", 256, 90, True, 2.0, False),
+        ]
+    else:
+        variants = [
+            ("float32_2048_250", 2048, 250, None, 2.0, False),
+            ("float32_128_90", 128, 90, None, 2.0, False),
+        ]
     results: dict[str, list[dict]] = {name: [] for name, *_ in variants}
-    for query_id, _, source_type in QUERIES:
+    queries = REFINE_QUERIES if refine else QUERIES
+    for query_id, _, source_type in queries:
         v = vectors[query_id]
-        if not quantized:
+        if refine or not quantized:
             references[query_id], _ = search(
                 base, v, source_type, limit=30, ef=128, exact=True,
+                ignore_quantization=quantized,
             )
         ref = references[query_id]
-        for name, ef, limit, rescore in variants:
-            # One warmup, three measurements; results are checked on each run.
-            search(base, v, source_type, limit=limit, ef=ef, rescore=rescore)
+        require(all(p["id"] in records for p in ref), "Foreign reference")
+        require(all(source_type == "all" or records[p["id"]][1] == source_type
+                    for p in ref), "Reference source filter mismatch")
+        if refine:
+            require(all(abs(cosine(records[p["id"]][0], v) - float(p["score"])) <= 1e-5
+                        for p in ref), "Reference score is not original cosine")
+        for name, ef, limit, rescore, oversampling, ignore in variants:
+            options = dict(limit=limit, ef=ef, rescore=rescore,
+                           oversampling=oversampling, ignore_quantization=ignore)
+            search(base, v, source_type, **options)
             timings = []
             qualities = []
             for _ in range(3):
-                candidates, ms = search(
-                    base, v, source_type, limit=limit, ef=ef, rescore=rescore,
-                )
+                candidates, ms = search(base, v, source_type, **options)
                 require(all(p["id"] in records for p in candidates), "Foreign candidate")
                 require(all(
                     source_type == "all" or records[p["id"]][1] == source_type
@@ -436,9 +485,16 @@ def measure(base: str, records: dict[str, Record], vectors: dict,
             }
             results[name].append(row)
             say(f"SEARCH: {name} {query_id} {row['ms']} ms "
-                f"recall@10={row['tie_aware_recall@10']:.2f}")
-    return {name: {"summary": aggregate(rows), "per_query": rows}
-            for name, rows in results.items()}
+                f"recall@10={row['tie_aware_recall@10']:.2f} "
+                f"recall@30={row['tie_aware_recall@30']:.2f}")
+    measurements = {}
+    for name, rows in results.items():
+        summary = aggregate(rows)
+        measurements[name] = {
+            "summary": summary, "sample_quality_gate": quality_gate(summary),
+            "per_query": rows,
+        }
+    return measurements
 
 
 def resources(container: str) -> dict:
@@ -461,6 +517,8 @@ def main() -> None:
     parser.add_argument("--expected-points", type=int, required=True)
     parser.add_argument("--sample-size", type=int, default=MAX_SAMPLE)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--refine", action="store_true",
+                        help="Refine INT8 ef, candidate limit and rescoring on 20 queries")
     args = parser.parse_args()
     require(not args.report.exists(), "Report already exists")
     require(args.report.parent.is_dir(), "Report parent missing")
@@ -474,12 +532,20 @@ def main() -> None:
     )) or {}
     require(set(volume_paths) <= {"/qdrant/storage", "/qdrant/snapshots", "/tmp"},
             "Source image declares unexpected volume paths")
-    for quantized in (False, True):
-        phase = "int8" if quantized else "float32"
+    phases = (("int8_q099", True, 0.99), ("int8_q100", True, 1.0)) if args.refine else (
+        ("float32", False, 0.99), ("int8", True, 0.99),
+    )
+    for phase_index, (phase, quantized, quantile) in enumerate(phases):
+        if args.refine and phase_index == 1:
+            previous = result["phases"]["int8_q099"]["measurements"]
+            if any(m["sample_quality_gate"] for name, m in previous.items()
+                   if name.startswith("int8_")):
+                say("INT8 Q0.99 PASSED SAMPLE QUALITY GATE; Q1.0 SKIPPED")
+                break
         say("=== " + phase.upper() + " ===")
         with isolated(image) as (container, base):
-            if not quantized:
-                embeddings = query_vectors()
+            if phase_index == 0:
+                embeddings = query_vectors(REFINE_QUERIES if args.refine else QUERIES)
                 records = sample(args.expected_points, args.sample_size)
                 distribution = dict(collections.Counter(r[1] for r in records.values()))
                 say("SAMPLE SOURCE COUNTS: " + json.dumps(distribution))
@@ -488,6 +554,7 @@ def main() -> None:
                 references: dict = {}
                 result = {
                     "status": "sample_comparison_complete",
+                    "refinement": args.refine,
                     "source_points": args.expected_points, "sample_points": len(records),
                     "sample_distribution": distribution, "dimension": DIMENSION,
                     "original_vector_bytes": len(records) * DIMENSION * 4,
@@ -503,12 +570,13 @@ def main() -> None:
                     ],
                     "phases": {},
                 }
-            info = build(base, records, quantized)
+            info = build(base, records, quantized, quantile=quantile)
             result["phases"][phase] = {
                 "indexed_vectors": info["indexed_vectors_count"],
                 "segments": info["segments_count"],
                 "config": info["config"],
-                "measurements": measure(base, records, embeddings, references, quantized),
+                "measurements": measure(base, records, embeddings, references, quantized,
+                                        refine=args.refine),
                 "resources": resources(container),
             }
     source_info(args.expected_points)
@@ -518,7 +586,8 @@ def main() -> None:
         say(f"=== {phase.upper()} SUMMARY ===")
         say(json.dumps(info["resources"], indent=2))
         for name, measurement in info["measurements"].items():
-            say(name + " " + json.dumps(measurement["summary"]))
+            say(name + " " + json.dumps({**measurement["summary"],
+                "sample_quality_gate": measurement["sample_quality_gate"]}))
     say("PILOT COMPLETE: " + str(args.report))
 
 
