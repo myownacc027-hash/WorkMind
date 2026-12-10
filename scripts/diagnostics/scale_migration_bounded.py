@@ -10,6 +10,8 @@ import json
 from datetime import datetime
 from pathlib import PurePath
 
+from scripts.diagnostics.scale_migration_launch_memory import HostLaunchMemoryLow
+
 GIB = 1024**3
 JOURNAL = "search-scale-live-migration-wsl12-recovery.jsonl"
 MIN_GUEST = 11 * GIB
@@ -122,8 +124,8 @@ def verify_guest_capacity(total: int, mem: dict) -> None:
 
 def verify_launch_memory(host_available: int, total: int, mem: dict) -> None:
     verify_guest_capacity(total, mem)
-    require(host_available >= MIN_HOST_LAUNCH,
-            "Need >=16 GiB available Windows RAM before bounded recovery")
+    if host_available < MIN_HOST_LAUNCH:
+        raise HostLaunchMemoryLow("Need >=16 GiB available Windows RAM before bounded recovery")
     require(mem["MemAvailable"] >= 2*GIB and mem["SwapFree"] >= 3*GIB,
             "Insufficient WSL RAM/swap launch headroom")
 

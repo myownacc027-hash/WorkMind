@@ -73,7 +73,7 @@ try {
     $oldEncoding = $env:PYTHONIOENCODING
     try {
         $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
-        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py tests/test_scale_migration_disk_rehearsal.py tests/test_scale_migration_disk_source_id.py tests/test_scale_migration_disk_quantization.py tests/test_scale_migration_disk_continue.py
+        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py tests/test_scale_migration_disk_rehearsal.py tests/test_scale_migration_disk_source_id.py tests/test_scale_migration_disk_quantization.py tests/test_scale_migration_disk_continue.py tests/test_scale_migration_launch_memory.py
         if ($LASTEXITCODE -ne 0) {
             throw 'Migration tests failed'
         }

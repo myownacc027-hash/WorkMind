@@ -310,3 +310,22 @@ comparison and 32 original Float32 anchor comparisons across this
 continuation are required. The interrupted run recorded only anchor IDs,
 not the original vector values, so this is not a pre-migration vector-value
 comparison. Search acceptance and a new checkpoint are still separate.
+
+
+### Post-scan host-memory admission
+
+Two continuation attempts passed all six journal/checkpoint/configuration
+checks but failed the second launch-memory gate before journal creation or
+Qdrant start. The PostgreSQL count scan can fill WSL's page cache between
+the first sample and the confirmation. The controller now distinguishes
+read-only inspection headroom from the unchanged 16 GiB launch requirement.
+It finishes database counts before the final admission wait. After explicit
+confirmation, and only with the exact original Qdrant stopped, PostgreSQL
+healthy and alone, and all disk/guest/resource checks passed, it may run
+one sync and clean-file-page-cache reclaim in docker-desktop WSL. It then
+measures actual Windows memory rather than assuming reclaim succeeded.
+Only the typed transient host launch-memory error is retried in bounded
+admission windows; other validation/command failures stop immediately.
+No cache reclaim in read-only mode or after Qdrant start. No journal
+creation until full launch admission. Existing guards and cumulative
+100 GiB budget are unchanged; no additional API writes or start retries.

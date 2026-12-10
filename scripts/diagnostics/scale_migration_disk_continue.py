@@ -1,16 +1,20 @@
 """Continue already-applied disk INT8 after the controlled 60 GiB growth stop.
 
 No API mutation, configuration copy into the container, recreation or cleanup.
-Only a separately confirmed cumulative 100 GiB VHDX limit is new.
+A separately confirmed cumulative 100 GiB VHDX limit is used.
+After confirmation, a bounded pre-start wait may reclaim clean WSL page cache.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import tempfile
 from pathlib import Path
 
 from scripts.diagnostics import scale_migration_apply as a
+from scripts.diagnostics import scale_migration_bounded as bounded
+from scripts.diagnostics import scale_migration_launch_memory as memory_gate
 from scripts.diagnostics import scale_migration_config as m
 from scripts.diagnostics import scale_migration_disk_rehearsal as disk
 from scripts.diagnostics import scale_migration_disk_source_id as source
@@ -173,30 +177,81 @@ def main() -> None:
     prior = validate_interrupted(raw, start=start, recovery=recovery,
                                  source_sha=source_sha, report_sha=report_sha)
 
-    def verify_launch():
+    def poll_host():
+        p.require(not stop_file.exists(), "Operator stop requested")
+        sample = lm.host_sample(args.project_root, args.vhdx, baseline)
+        p.require(not lm.host_critical(sample, max_growth_gib=LIMIT), "Resource budget exceeded")
+        verify_disk_reserve(sample)
+        return sample
+
+    def verify_static():
         p.require(lm.sha(prior_path.read_bytes()) == prior["sha256"]
                   and lm.sha(source_path.read_bytes()) == source_sha
                   and lm.sha(args.report.read_bytes()) == report_sha, "Prior evidence changed")
-        verify_stopped(prior, max_growth_gib=LIMIT)
+        state = verify_stopped(prior, max_growth_gib=LIMIT)
         config_sha = verify_persisted(identity, active_config)
         p.require(r.checkpoint_metadata(args.checkpoint, expected) == cp, "Checkpoint changed")
+        verify_disk_reserve(state["host"])
+        p.require(state["guest_memory"]["SwapFree"] >= 3*a.GIB, "Insufficient WSL swap")
+        return state, config_sha
+
+    def verify_launch():
+        _, current_sha = verify_static()
         launch = lm.check_headroom(args.project_root, args.vhdx, baseline,
                                    bounded_retry=True, max_growth_gib=LIMIT)
         verify_disk_reserve(launch)
-        return launch, config_sha
+        return launch, current_sha
 
-    launch, config_sha = verify_launch()
+    # A PostgreSQL statistics scan may fill the guest page cache. Do not treat
+    # a host-memory measurement taken before it as authorization to launch.
+    _, config_sha = memory_gate.wait_for_launch(
+        verify_static, poll_host, minimum_host=8*a.GIB, minimum_reclaim_host=8*a.GIB,
+        report=p.say)
     p.require(r.database_stats(expected, cp) == start["live"]["database_stats"],
               "PostgreSQL statistics changed")
+    p.say("POSTGRESQL STATISTICS: PASS")
+    p.say(f"HOST RAM AFTER POSTGRESQL SCAN: {a.host_available()/a.GIB:.2f} GiB")
+    cache_reclaim = {"executed": False, "reason": "not_needed"}
+
+    def reclaim_after_confirmation():
+        # Revalidate the exact stopped container, only-PG Docker inventory,
+        # checkpoint and guards before touching the shared guest page cache.
+        state, current_sha = verify_static()
+        p.require(current_sha == config_sha, "Persisted config changed")
+        host, mem = state["host"], state["guest_memory"]
+        cache_reclaim.update(host_available_before=host["host_available"],
+                             guest_memory_before=mem)
+        if host["host_available"] >= bounded.MIN_HOST_LAUNCH:
+            cache_reclaim["reason"] = "host_memory_recovered"
+            return
+        if mem["Cached"] < a.GIB:
+            cache_reclaim["reason"] = "no_large_file_cache"
+            p.say("WSL file cache is small; waiting for Windows RAM")
+            return
+        p.require(mem["MemAvailable"] >= 2*a.GIB and mem["SwapFree"] >= 3*a.GIB,
+                  "Insufficient WSL headroom for cache reclaim")
+        p.require(not stop_file.exists(), "Operator stop requested")
+        p.say("RECLAIMING WSL CLEAN FILE CACHE ONCE; QDRANT REMAINS STOPPED")
+        subprocess.run(["wsl.exe", "-d", "docker-desktop", "-u", "root",
+                        "--", "sh", "-c", "sync && echo 1 > /proc/sys/vm/drop_caches"],
+                       stdin=subprocess.DEVNULL, check=True, timeout=90)
+        cache_reclaim.update(executed=True, reason="post_scan_file_cache")
+        p.say("WSL CACHE RECLAIM COMPLETE; waiting for actual Windows RAM")
+
     p.say("SIX JOURNALS, RETAINED CHECKPOINT, PERSISTED ACTIVE TARGET: PASS")
     p.say("DISK RESERVE: PASS; cumulative VHDX limit 100 GiB from original baseline")
     p.say("Existing optimizer will continue on startup. No collection API writes.")
     if not args.apply:
         p.say("PREFLIGHT COMPLETE; QDRANT NOT STARTED")
         return
+    p.say("After confirmation, may reclaim clean WSL file cache once and wait for >=16 GiB host RAM.")
     p.require(input("Type " + CONFIRMATION + " to proceed: ").strip() == CONFIRMATION,
               "Cancelled; no live changes")
-    launch, config_sha = verify_launch()
+    launch, current_sha = memory_gate.wait_for_launch(
+        verify_launch, poll_host, minimum_host=bounded.MIN_HOST_LAUNCH,
+        minimum_reclaim_host=8*a.GIB, reclaim=reclaim_after_confirmation, report=p.say)
+    p.require(current_sha == config_sha, "Persisted config changed")
+    # Journal creation and start remain strictly after full launch admission.
     journal = a.Journal(target)
     journal.add("quantization_continuation_start", identity=identity, expected=expected,
                 baseline=vars(baseline), max_growth_gib=LIMIT, previous_growth_limit_gib=60,
@@ -204,7 +259,8 @@ def main() -> None:
                 recovery_sha256=recovery["sha256"], disk_rehearsal_sha256=report_sha,
                 checkpoint_manifest_sha256=cp["checkpoint_manifest_sha256"],
                 persisted_config_sha256=config_sha, active_config=active_config,
-                launch_memory=launch, previous_progress=prior["last_progress"])
+                launch_memory=launch, previous_progress=prior["last_progress"],
+                cache_reclaim=cache_reclaim)
     watch = a.Watchdog(args.project_root, args.vhdx, identity, baseline, journal, stop_file,
                        capture_guest_details=True, max_growth_gib=LIMIT)
     fast = lm.FastGuard(watch)
@@ -214,7 +270,15 @@ def main() -> None:
     try:
         fast.thread.start()
         watch.check()
-        launch, config_sha_now = verify_launch()
+        def guarded_poll():
+            watch.check()
+            return poll_host()
+
+        # A final transient host-memory drop may delay, but never bypass,
+        # guarded admission. No second cache reclaim and no start retry.
+        launch, config_sha_now = memory_gate.wait_for_launch(
+            verify_launch, guarded_poll, minimum_host=bounded.MIN_HOST_LAUNCH,
+            minimum_reclaim_host=8*a.GIB, report=p.say)
         p.require(config_sha_now == config_sha, "Persisted config changed")
         journal.add("launch_verified", launch_memory=launch)
         watch.check()
