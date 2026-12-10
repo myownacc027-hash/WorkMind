@@ -281,3 +281,32 @@ Even after a successful stage, search acceptance, a guarded normal startup
 without temporary low-memory overrides, and a new verified checkpoint
 remain separate. Do not treat memory byte proxies as full per-point proof,
 nor the isolated tmpfs rehearsal as SSD latency evidence.
+
+
+## Controlled continuation after the cumulative VHDX budget stop
+
+On 2026-12-09 both target PATCHes were verified and the optimizer ran until
+the original cumulative VHDX growth reached 60 GiB. The sixth journal
+recorded a controlled SIGTERM stop, not OOM. The Windows Update restart
+occurred later. After operator-approved removal of obsolete backup
+directories, about 302 GiB was free on D:. The retained checkpoint and CAS
+dependency remain mandatory; metadata is checked, not a new restore test.
+
+One separately confirmed continuation may use a 100 GiB cumulative VHDX
+growth limit measured against the SAME original baseline (not a reset).
+Both fast and slow guards use that limit, and all prior paths retain the
+60 GiB default. The 200 GiB free-data-drive, 20 GiB system-drive, host RAM,
+guest/swap and identity/OOM safeguards remain unchanged. Admission also
+requires space for the remaining growth plus 210 GiB reserve and the
+verified WSL12 profile. No automatic retries or compaction.
+
+The controller verifies all six journals, the exact disk rehearsal and
+retained checkpoint, stopped container lifecycle and persisted active
+collection configuration before starting the same container. There are no
+collection mutation requests: the already-enabled optimizer continues on
+startup. After convergence, strict disk INT8/point/index coverage, exact
+counts, both segment schemas, source filter samples, 500-point PostgreSQL
+comparison and 32 original Float32 anchor comparisons across this
+continuation are required. The interrupted run recorded only anchor IDs,
+not the original vector values, so this is not a pre-migration vector-value
+comparison. Search acceptance and a new checkpoint are still separate.

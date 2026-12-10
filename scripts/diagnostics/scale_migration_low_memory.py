@@ -145,7 +145,7 @@ def host_sample(root: Path, vhdx: Path, baseline: a.ResourceSample) -> dict:
             "vhdx_growth_bytes": vhdx.stat().st_size - baseline.vhdx_bytes}
 
 
-def host_critical(sample: dict) -> list[str]:
+def host_critical(sample: dict, *, max_growth_gib: int = 60) -> list[str]:
     reasons = []
     if sample["host_available"] < 3*GIB:
         reasons.append("host_available_below_3_gib")
@@ -153,8 +153,9 @@ def host_critical(sample: dict) -> list[str]:
         reasons.append("system_free_below_20_gib")
     if sample["data_free"] < 200*GIB:
         reasons.append("data_free_below_200_gib")
-    if sample["vhdx_growth_bytes"] >= 60*GIB:
-        reasons.append("vhdx_growth_at_least_60_gib")
+    _, limit_bytes = a.growth_limits(max_growth_gib)
+    if sample["vhdx_growth_bytes"] >= limit_bytes:
+        reasons.append(f"vhdx_growth_at_least_{max_growth_gib}_gib")
     return reasons
 
 
@@ -186,7 +187,7 @@ class FastGuard:
             try:
                 sample = host_sample(self.watch.root, self.watch.vhdx,
                                      self.watch.baseline)
-                critical = host_critical(sample)
+                critical = host_critical(sample, max_growth_gib=getattr(self.watch, "max_growth_gib", 60))
                 if self.watch.stop_file.exists():
                     critical.append("operator stop file")
                 if sequence % 10 == 0 or critical:
@@ -203,9 +204,11 @@ class FastGuard:
 
 
 def check_headroom(root: Path, vhdx: Path, baseline: a.ResourceSample, *,
-                   bounded_retry: bool = False) -> dict | None:
+                   bounded_retry: bool = False, max_growth_gib: int = 60) -> dict | None:
+    p.require(max_growth_gib == 60 or bounded_retry,
+              "Revised growth budget requires bounded WSL profile")
     sample = host_sample(root, vhdx, baseline)
-    p.require(not host_critical(sample), "Original resource budget exceeded")
+    p.require(not host_critical(sample, max_growth_gib=max_growth_gib), "Resource budget exceeded")
     total = int(p.docker("info", "--format", "{{.MemTotal}}", timeout=30))
     if bounded_retry:
         p.require(p.docker("ps", "--format", "{{.Names}}").splitlines() ==
@@ -217,7 +220,7 @@ def check_headroom(root: Path, vhdx: Path, baseline: a.ResourceSample, *,
                                              "/proc/meminfo", timeout=15))
         # Sample host RAM again after the Docker calls, before authorizing start.
         sample = host_sample(root, vhdx, baseline)
-        p.require(not host_critical(sample), "Original resource budget exceeded")
+        p.require(not host_critical(sample, max_growth_gib=max_growth_gib), "Resource budget exceeded")
         bounded.verify_launch_memory(sample["host_available"], total, mem)
         evidence = {"docker_mem_total": total, "guest_memory": mem, **sample}
         p.say("BOUNDED WSL PROFILE: PASS " + json.dumps(evidence))

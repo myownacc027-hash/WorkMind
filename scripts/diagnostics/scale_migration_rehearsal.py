@@ -115,6 +115,34 @@ def pg_query(sql: str, timeout: int = 120) -> str:
     )
 
 
+def database_stats(expected: int, cp: dict) -> dict:
+    counts = json.loads(pg_query(
+        "SELECT json_build_object('chunks',count(*),'indexed',count(*) FILTER "
+        "(WHERE embedding_status='indexed' AND qdrant_point_id IS NOT NULL)) "
+        "FROM document_chunks;"
+    ))
+    p.require(counts["indexed"] == expected, "PostgreSQL index count mismatch")
+    stats = json.loads(pg_query(
+        "SELECT json_build_object("
+        "'emails',(SELECT count(*) FROM email_messages),"
+        "'attachments',(SELECT count(*) FROM attachments),"
+        "'cas_objects',(SELECT count(*) FROM stored_objects),"
+        "'cas_bytes',(SELECT coalesce(sum(size_bytes),0) FROM stored_objects),"
+        "'unresolved',(SELECT count(*) FROM processing_jobs WHERE "
+        "status IN ('pending','processing','error')),"
+        "'alembic_revision',(SELECT version_num FROM alembic_version));"
+    ))
+    stats.update(counts)
+    p.require(stats["unresolved"] == 0, "Unresolved processing jobs exist")
+    for field in ("emails", "attachments", "chunks", "unresolved", "alembic_revision"):
+        p.require(str(stats[field]) == str(cp["database_stats"][field]),
+                  f"Checkpoint database statistics mismatch: {field}")
+    for field in ("cas_objects", "cas_bytes"):
+        p.require(int(stats[field]) == int(cp[field]),
+                  f"Checkpoint CAS statistics mismatch: {field}")
+    return stats
+
+
 def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
               *, paused_baseline: dict | None = None,
               observe_counter_overcount: bool = False,
@@ -172,30 +200,7 @@ def preflight(root: Path, vhdx: Path, expected: int, backup: Path,
     components = live_read("/collections/" + p.COLLECTION + "/memory")
     p.say("LIVE COLLECTION MEMORY: " + json.dumps(components))
     p.require(exact_count(p.SOURCE, live=True) == expected, "Exact Qdrant count mismatch")
-    counts = json.loads(pg_query(
-        "SELECT json_build_object('chunks',count(*),'indexed',count(*) FILTER "
-        "(WHERE embedding_status='indexed' AND qdrant_point_id IS NOT NULL)) "
-        "FROM document_chunks;"
-    ))
-    p.require(counts["indexed"] == expected, "PostgreSQL index count mismatch")
-    stats = json.loads(pg_query(
-        "SELECT json_build_object("
-        "'emails',(SELECT count(*) FROM email_messages),"
-        "'attachments',(SELECT count(*) FROM attachments),"
-        "'cas_objects',(SELECT count(*) FROM stored_objects),"
-        "'cas_bytes',(SELECT coalesce(sum(size_bytes),0) FROM stored_objects),"
-        "'unresolved',(SELECT count(*) FROM processing_jobs WHERE "
-        "status IN ('pending','processing','error')),"
-        "'alembic_revision',(SELECT version_num FROM alembic_version));"
-    ))
-    stats.update(counts)
-    p.require(stats["unresolved"] == 0, "Unresolved processing jobs exist")
-    for field in ("emails", "attachments", "chunks", "unresolved", "alembic_revision"):
-        p.require(str(stats[field]) == str(cp["database_stats"][field]),
-                  f"Checkpoint database statistics mismatch: {field}")
-    for field in ("cas_objects", "cas_bytes"):
-        p.require(int(stats[field]) == int(cp[field]),
-                  f"Checkpoint CAS statistics mismatch: {field}")
+    stats = database_stats(expected, cp)
     p.say("CHECKPOINT DATABASE COUNTS: PASS")
     p.say("LIVE PREFLIGHT: PASS")
     return {"backup": cp, "version": version, "before_config": info["config"],

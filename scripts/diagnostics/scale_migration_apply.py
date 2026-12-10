@@ -21,7 +21,7 @@ from scripts.diagnostics import quantization_pilot as p
 from scripts.diagnostics import scale_migration_bounded as bounded
 from scripts.diagnostics import scale_migration_config as m
 from scripts.diagnostics import scale_migration_rehearsal as r
-from scripts.diagnostics.scale_migration_guards import GIB, ResourceSample, assess
+from scripts.diagnostics.scale_migration_guards import GIB, ResourceSample, assess, growth_limits
 
 COLLECTION_PATH = "/collections/" + p.COLLECTION
 JOURNAL_NAME = "search-scale-live-migration.jsonl"
@@ -99,7 +99,9 @@ class Journal:
 class Watchdog:
     def __init__(self, root: Path, vhdx: Path, identity: str,
                  baseline: ResourceSample, journal: Journal, stop_file: Path, *,
-                 capture_guest_details: bool = False):
+                 capture_guest_details: bool = False, max_growth_gib: int = 60):
+        growth_limits(max_growth_gib)
+        self.max_growth_gib = max_growth_gib
         self.root, self.vhdx, self.identity = root, vhdx, identity
         self.baseline, self.journal, self.stop_file = baseline, journal, stop_file
         self.capture_guest_details = capture_guest_details
@@ -170,7 +172,8 @@ class Watchdog:
                 else:
                     s = resource_sample(self.root, self.vhdx, self.identity)
                 guest_low = guest_low + 1 if s.guest_available < GIB else 0
-                decision = assess(s, self.baseline, consecutive_guest_low=guest_low)
+                decision = assess(s, self.baseline, consecutive_guest_low=guest_low,
+                                  max_growth_gib=self.max_growth_gib)
                 self.high_water["vhdx_bytes"] = max(self.high_water["vhdx_bytes"], s.vhdx_bytes)
                 for key in ("system_free", "data_free", "host_available",
                             "guest_available", "swap_free"):

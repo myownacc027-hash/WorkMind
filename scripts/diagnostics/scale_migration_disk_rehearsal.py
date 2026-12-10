@@ -122,7 +122,7 @@ def load_context(args):
               and args.vhdx.drive.upper() != args.project_root.drive.upper(),
               "Exact separate Docker VHDX required")
 
-    def verify_stopped(attempt: dict | None = None) -> dict:
+    def verify_stopped(attempt: dict | None = None, *, max_growth_gib: int = 60) -> dict:
         for path, digest in ((original, orig_sha), (second, resume_sha),
                              (third, previous["sha256"]), (fourth, success["sha256"])):
             p.require(lm.sha(path.read_bytes()) == digest, "Prior journal changed")
@@ -140,7 +140,8 @@ def load_context(args):
         mem = bounded.parse_meminfo(p.docker("exec", "workmind-postgres", "cat", "/proc/meminfo"))
         bounded.verify_guest_capacity(total, mem)
         host = lm.host_sample(args.project_root, args.vhdx, baseline)
-        p.require(not lm.host_critical(host) and host["host_available"] >= 8*a.GIB
+        p.require(not lm.host_critical(host, max_growth_gib=max_growth_gib)
+                  and host["host_available"] >= 8*a.GIB
                   and mem["MemAvailable"] >= 2*a.GIB, "Insufficient isolated rehearsal headroom")
         return {"host": host, "guest_memory": mem}
 

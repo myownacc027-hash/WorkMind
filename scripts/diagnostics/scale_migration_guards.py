@@ -24,8 +24,15 @@ class ResourceSample:
     oom_killed: bool = False
 
 
+def growth_limits(max_growth_gib: int = 60) -> tuple[int, int]:
+    """Original policy or explicitly selected disk-continuation policy."""
+    if type(max_growth_gib) is not int or max_growth_gib not in (60, 100):
+        raise ValueError("Unexpected VHDX growth limit")
+    return (max_growth_gib - 20) * GIB, max_growth_gib * GIB
+
+
 def assess(current: ResourceSample, baseline: ResourceSample, *,
-           consecutive_guest_low: int = 0) -> dict:
+           consecutive_guest_low: int = 0, max_growth_gib: int = 60) -> dict:
     critical = []
     warnings = []
     growth = current.vhdx_bytes - baseline.vhdx_bytes
@@ -33,10 +40,11 @@ def assess(current: ResourceSample, baseline: ResourceSample, *,
         critical.append("system_free_below_20_gib")
     if current.data_free < 200 * GIB:
         critical.append("data_free_below_200_gib")
-    if growth >= 60 * GIB:
-        critical.append("vhdx_growth_at_least_60_gib")
-    elif growth >= 40 * GIB:
-        warnings.append("vhdx_growth_at_least_40_gib")
+    warning_bytes, limit_bytes = growth_limits(max_growth_gib)
+    if growth >= limit_bytes:
+        critical.append(f"vhdx_growth_at_least_{max_growth_gib}_gib")
+    elif growth >= warning_bytes:
+        warnings.append(f"vhdx_growth_at_least_{max_growth_gib - 20}_gib")
     if current.host_available < 3 * GIB:
         critical.append("host_available_below_3_gib")
     if current.guest_available < GIB:
