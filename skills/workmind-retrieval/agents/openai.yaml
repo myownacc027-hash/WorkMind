@@ -1,0 +1,4 @@
+interface:
+  display_name: "WorkMind Retrieval"
+  short_description: "Поиск и проверка фактов в локальной базе WorkMind через MCP"
+  default_prompt: "Используй WorkMind Retrieval: найди первичные источники, проверь контекст и дай ответ с доказательствами. Не изменяй данные."

@@ -1,0 +1,19 @@
+name: WorkMind skill contract
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  workmind-skill-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python scripts/check_workmind_skill.py
+      - run: python -m unittest discover -s tests -p test_workmind_skill_contract.py

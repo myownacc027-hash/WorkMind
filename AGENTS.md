@@ -23,4 +23,11 @@
 - Keep issue #7 **open** until: mail and attachments finish, indexes/CAS are verified, a new post-import backup is verified (preferably restore-tested), the owner approves an inventory of cleanup targets, the cleanup is executed, and WorkMind passes post-cleanup checks.
 - The only default cleanup behavior is **read-only inventory/dry-run**; deletion requires explicit approval for each affected category/path. Do not delete the last verified recovery point.
 
+## Mandatory retrieval skill contract review
+
+- The canonical agent skill is [skills/workmind-retrieval](skills/workmind-retrieval/SKILL.md). Its MCP catalog and evidence workflows are part of the public interface, not optional documentation.
+- Any change to MCP registration, tool arguments/defaults, source identity, search/filter/ranking, provenance, redaction, knowledge access or storage contracts requires reviewing the whole retrieval skill in the same change. Update affected instructions and acceptance scenarios, or record why they remain correct.
+- Before declaring the change complete, run `python scripts/check_workmind_skill.py` and `python -m unittest discover -s tests -p test_workmind_skill_contract.py`. A stale lock is a review failure, not permission to bypass the check. Refresh only after semantic review with `python scripts/check_workmind_skill.py --refresh --reason "..."`. Never auto-refresh in CI. Commit the lock and affected skill files with the implementation.
+- Keep the skill client-neutral and free of private data, machine-specific paths, credentials and hardcoded live counts. Deploy a copy corresponding to the installed MCP version, not an arbitrary latest branch. See [skill maintenance](docs/operations/skill-maintenance.md).
+
 This file is deliberately short. The linked runbooks contain the operational details and are versioned with the project.
