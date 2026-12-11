@@ -4,7 +4,8 @@
     "apps/mcp_server/audit.py": "97bca02529718d70c8ee45aefbf3053955b63718",
     "apps/mcp_server/audit_status.py": "e188c8996a687fe34e65f8c90073bb01382cab30",
     "apps/mcp_server/check.py": "3cf13e4a8238472de7ddc37e31c9142b27a5b868",
-    "apps/mcp_server/server.py": "b51432786e26fc8582e8158729b4592ecacda736",
+    "apps/mcp_server/email_analytics.py": "4b16cb6381486694e4891daa3f7dbc01355d74ee",
+    "apps/mcp_server/server.py": "56f5ca332c43ac2dce90a6c80b51c7b959af283e",
     "apps/mcp_server/services.py": "02cfd7f8843cac44ede47446f494e0d00eb22f9c",
     "packages/common/config.py": "843d43257388b9736299ab4f10966ae4d2e89103",
     "packages/database/models.py": "8060d9d636d20cc7b4e808c35f37ff372fbcd720",
@@ -31,17 +32,36 @@
     "packages/security/redaction.py": "9487589a6fbbfc10af2d78ca7f3331daa559d496",
     "packages/storage.py": "b0a4cf1d54928f52285b6aaa589927d9eefa5de6",
     "pyproject.toml": "b4da5cc0822258fb1d05ac12166a500a0e60dba4",
-    "skills/workmind-retrieval/SKILL.md": "bfd9208610f0fd7563cb1bb336b691c4563a6a80",
+    "skills/workmind-retrieval/SKILL.md": "058c5ef9ef5ef3f2914a8824f39f048f971ea8a3",
     "skills/workmind-retrieval/agents/openai.yaml": "b00795b116a71394575a874a612fff38d4ba217d",
-    "skills/workmind-retrieval/references/mcp-contract.md": "be9834045dd97cdc39ec1a281716d4052f77d631",
-    "skills/workmind-retrieval/references/workflows.md": "d4d67357ac82d0b4e4ada3a3c95c045238a7c368"
+    "skills/workmind-retrieval/references/mcp-contract.md": "6361f196220e1f699702cab7b2e13af5d96f1034",
+    "skills/workmind-retrieval/references/workflows.md": "dad0b0b413c158636ecdb6ee993672198b000682"
   },
   "format_version": 1,
-  "review": "Require complete email citation metadata (timestamp with explicit provenance/time zone, sender, exact subject and source ref), including attachment parents; reviewed actual sent_at/received_at/date and source identity fields. Added acceptance scenarios. MCP signatures and application runtime unchanged.",
+  "review": "Add three PostgreSQL-only archive analytics tools with shared strict metadata filters, exact unique-message count, process-bound keyset pagination, grouped statistics, explicit archive/time/direction scope, and honest coverage. Reviewed canonical retrieval routing, metadata citation rules, nested filter contract, response semantics, and acceptance scenarios. Existing tool signatures unchanged. No database or index migration.",
   "tools": {
+    "aggregate_workmind_emails": {
+      "filters": {
+        "default": null,
+        "required": false
+      },
+      "group_by": {
+        "required": true
+      },
+      "group_limit": {
+        "default": 100,
+        "required": false
+      }
+    },
     "apply_workmind_extraction_job": {
       "job_id": {
         "required": true
+      }
+    },
+    "count_workmind_emails": {
+      "filters": {
+        "default": null,
+        "required": false
       }
     },
     "extract_workmind_knowledge": {
@@ -306,6 +326,20 @@
       },
       "limit": {
         "default": 500,
+        "required": false
+      }
+    },
+    "list_workmind_emails": {
+      "cursor": {
+        "default": null,
+        "required": false
+      },
+      "filters": {
+        "default": null,
+        "required": false
+      },
+      "page_size": {
+        "default": 50,
         "required": false
       }
     },
