@@ -62,3 +62,35 @@ and add recall of exact top-30 IDs/sources anywhere in the returned pool,
 unique source counts, and reference score thresholds. Pool source recall
 is not a tie-aware measure of business relevance. No automatic selection,
 production GO, normal startup or backup replacement.
+
+
+## Missing-neighbor and installed hybrid diagnosis
+
+After the nine-profile refinement failed, do not repeat broad ANN sweeps
+or change graph configuration. Diagnose barcode, shipping, stock,
+inventory and supplier in one guarded read-only run. Require the exact
+previous refinement report digest and matching complete journal/lifecycle
+in addition to the earlier evidence. Preserve the same temporary server
+config, existing stopped container identity, checkpoint and original
+resource limits (including cumulative 100 GiB VHDX growth).
+
+For each query run the actual installed search_hybrid pipeline with the
+current application policy and with explicit INT8 rescore/oversampling4,
+same ef and same application candidate limit (300 for the measured
+settings). Disposable child processes substitute precomputed local query
+embeddings and a read-only Qdrant adapter; SQLAlchemy sessions connect
+to the existing local PostgreSQL using read-only transactions and a
+statement timeout. Actual production code and settings are not changed.
+Capture the semantic and lexical candidate sources, final result counts,
+quality rejections, warnings count and elapsed time. Fingerprint installed
+code. This is a pipeline diagnostic excluding embedding inference, not
+an end-to-end latency SLA or business relevance acceptance.
+
+Exact Float32 top100 with the same source filter, retrieved original
+vectors and independently computed cosine distinguish threshold ties,
+identical vectors and real score deficits. Count exact top30 sources
+recovered in the lexical/semantic union. The result overlap is not an
+exhaustive relevance judgment. Save titles, snippets and full warnings
+only to the separate local private review JSON; the summary contains
+aggregate metrics and no document content. Stop the original Qdrant and
+verify unchanged config and integrity. No automatic production GO.

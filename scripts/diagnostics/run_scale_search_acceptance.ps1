@@ -21,14 +21,18 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $TriggerSha256,
     [switch] $Refine,
+    [switch] $Diagnose,
+    [string] $RefinementSha256,
     [string] $AcceptanceSha256,
     [switch] $Apply
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ([bool]$Refine -ne [bool]$AcceptanceSha256) {
-    throw 'Refine requires AcceptanceSha256; base acceptance does not'
+if (($Refine -and $Diagnose) -or
+    ([bool]($Refine -or $Diagnose) -ne [bool]$AcceptanceSha256) -or
+    ([bool]$Diagnose -ne [bool]$RefinementSha256)) {
+    throw 'Invalid mode or previous report digest'
 }
 $stage = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $python = Join-Path $ProjectRoot '.venv\Scripts\python.exe'
@@ -56,7 +60,7 @@ try {
     $busy = @(Get-CimInstance Win32_Process |
         Where-Object {
             $_.ProcessId -ne $PID -and
-            $_.CommandLine -match 'apps\.(attachment_processor|history_importer|processing_worker|outlook_collector|document_ingestion|sync_runner)\.|workmind-(attachments-worker|history-import|worker|outlook|sync-now|documents-import|documents-reprocess)\.exe|_backup_engine\.py|_restore_engine\.py|quantization_pilot\.py|scale_migration_rehearsal|scale_migration_apply|scale_migration_resume|scale_migration_low_memory|scale_migration_disk_rehearsal|scale_migration_disk_source_id|scale_migration_disk_quantization|scale_migration_disk_continue|scale_search_acceptance'
+            $_.CommandLine -match 'apps\.(attachment_processor|history_importer|processing_worker|outlook_collector|document_ingestion|sync_runner)\.|workmind-(attachments-worker|history-import|worker|outlook|sync-now|documents-import|documents-reprocess)\.exe|_backup_engine\.py|_restore_engine\.py|quantization_pilot\.py|scale_migration_rehearsal|scale_migration_apply|scale_migration_resume|scale_migration_low_memory|scale_migration_disk_rehearsal|scale_migration_disk_source_id|scale_migration_disk_quantization|scale_migration_disk_continue|scale_search_acceptance|scale_search_diagnosis'
         })
     if ($busy.Count -gt 0) {
         throw 'Active WorkMind writer or pilot found'
@@ -78,7 +82,7 @@ try {
     $oldEncoding = $env:PYTHONIOENCODING
     try {
         $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
-        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py tests/test_scale_migration_disk_rehearsal.py tests/test_scale_migration_disk_source_id.py tests/test_scale_migration_disk_quantization.py tests/test_scale_migration_disk_continue.py tests/test_scale_migration_launch_memory.py tests/test_scale_search_acceptance_core.py tests/test_scale_search_refinement_core.py
+        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py tests/test_scale_migration_disk_rehearsal.py tests/test_scale_migration_disk_source_id.py tests/test_scale_migration_disk_quantization.py tests/test_scale_migration_disk_continue.py tests/test_scale_migration_launch_memory.py tests/test_scale_search_acceptance_core.py tests/test_scale_search_refinement_core.py tests/test_scale_search_diagnosis.py
         if ($LASTEXITCODE -ne 0) {
             throw 'Migration tests failed'
         }
@@ -95,6 +99,7 @@ try {
             '--trigger-sha256', $TriggerSha256
         )
         if ($Refine) { $pilotArgs += @('--refine', '--acceptance-sha256', $AcceptanceSha256) }
+        if ($Diagnose) { $pilotArgs += @('--diagnose', '--acceptance-sha256', $AcceptanceSha256, '--refinement-sha256', $RefinementSha256) }
         if ($Apply) { $pilotArgs += '--apply' }
         & $python @pilotArgs
         if ($LASTEXITCODE -ne 0) {

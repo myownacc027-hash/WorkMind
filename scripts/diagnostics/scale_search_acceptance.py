@@ -28,6 +28,7 @@ from scripts.diagnostics import scale_migration_rehearsal as r
 from scripts.diagnostics import scale_migration_resume as prev
 from scripts.diagnostics import scale_search_acceptance_core as core
 from scripts.diagnostics import scale_search_refinement_core as refinement
+from scripts.diagnostics import scale_search_diagnosis as diagnosis
 
 p = a.p
 LIMIT = 100
@@ -307,14 +308,19 @@ def main():
     for key in ("recovery-sha256", "continuation-sha256", "trigger-sha256"):
         parser.add_argument("--"+key, required=True)
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--refine", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--refine", action="store_true")
+    mode.add_argument("--diagnose", action="store_true")
     parser.add_argument("--acceptance-sha256")
+    parser.add_argument("--refinement-sha256")
     args = parser.parse_args()
-    p.require(args.refine == bool(args.acceptance_sha256),
-              "Refinement requires the previous acceptance report SHA256")
+    p.require((args.refine or args.diagnose) == bool(args.acceptance_sha256)
+              and args.diagnose == bool(args.refinement_sha256), "Previous report hashes required")
     directory = args.report.parent
-    output = directory / (REFINEMENT_REPORT if args.refine else REPORT)
-    journal_path = directory / (REFINEMENT_JOURNAL if args.refine else JOURNAL)
+    output = directory / (diagnosis.REPORT if args.diagnose else REFINEMENT_REPORT if args.refine else REPORT)
+    journal_path = directory / (diagnosis.JOURNAL if args.diagnose else REFINEMENT_JOURNAL if args.refine else JOURNAL)
+    review_path = directory / diagnosis.REVIEW
+    p.require(not args.diagnose or not review_path.exists(), "Local diagnosis review already exists")
     stop_file = directory / "search-scale-live-migration.stop"
     p.require(not output.exists() and not journal_path.exists() and not stop_file.exists(),
               "Prior acceptance or operator stop exists; inspect before retry")
@@ -326,12 +332,22 @@ def main():
     previous_report = directory / REPORT
     previous_journal = directory / JOURNAL
     latest = None
-    if args.refine:
+    previous_acceptance = None
+    refinement_report = directory / REFINEMENT_REPORT
+    refinement_journal = directory / REFINEMENT_JOURNAL
+    if args.refine or args.diagnose:
         latest = refinement.previous_acceptance(
             previous_report.read_bytes(), previous_journal.read_bytes(),
             report_sha=args.acceptance_sha256, report_path=previous_report,
             prior=prior, start=start, expected=expected)
         q.verify_index_check(json.loads(previous_report.read_bytes())["index_check"], expected)
+        previous_acceptance = latest
+    if args.diagnose:
+        latest = diagnosis.previous_refinement(
+            refinement_report.read_bytes(), refinement_journal.read_bytes(),
+            report_sha=args.refinement_sha256, report_path=refinement_report,
+            previous=previous_acceptance, prior=prior, start=start, expected=expected)
+        q.verify_index_check(json.loads(refinement_report.read_bytes())["index_check"], expected)
     persisted = latest["persisted_sha"] if latest is not None else None
 
     def poll():
@@ -346,10 +362,14 @@ def main():
         p.require(lm.sha((directory / cont.JOURNAL).read_bytes()) == prior["sha256"]
                   and lm.sha((directory / TRIGGER).read_bytes()) == prior["trigger_sha256"],
                   "Acceptance input changed")
-        if latest is not None:
-            p.require(lm.sha(previous_report.read_bytes()) == latest["report_sha256"]
-                      and lm.sha(previous_journal.read_bytes()) == latest["journal_sha256"],
+        if previous_acceptance is not None:
+            p.require(lm.sha(previous_report.read_bytes()) == previous_acceptance["report_sha256"]
+                      and lm.sha(previous_journal.read_bytes()) == previous_acceptance["journal_sha256"],
                       "Previous acceptance evidence changed")
+        if args.diagnose:
+            p.require(lm.sha(refinement_report.read_bytes()) == latest["report_sha256"]
+                      and lm.sha(refinement_journal.read_bytes()) == latest["journal_sha256"],
+                      "Previous refinement evidence changed")
         state = verify_stopped(latest if latest is not None else prior, max_growth_gib=LIMIT)
         digest = cont.verify_persisted(identity, cfg)
         # Exact config semantics are checked by verify_persisted. The manual
@@ -380,18 +400,25 @@ def main():
         p.say("PREFLIGHT ONLY; QDRANT NOT STARTED")
         return
     cases = cases_for(prior)
-    if args.refine:
+    if args.refine or args.diagnose:
         cases += refinement.extra_cases(p.REFINE_QUERIES)
         p.require(len(cases) == 16 and len({case["id"] for case in cases}) == 16,
                   "Unexpected refinement query inventory")
-    confirmation = REFINEMENT_CONFIRMATION if args.refine else CONFIRMATION
+    if args.diagnose:
+        by_id = {case["id"]:case for case in cases}
+        cases = [by_id[key] for key in diagnosis.CASES]
+    confirmation = ("DIAGNOSE SEARCH workmind_chunks" if args.diagnose else
+                    REFINEMENT_CONFIRMATION if args.refine else CONFIRMATION)
     p.require(input("Type "+confirmation+" to proceed: ").strip() == confirmation,
               "Cancelled; Qdrant not started")
     profiles = embeddings(args.project_root, cases)
-    if args.refine:
+    if args.refine or args.diagnose:
         p.require(profiles["current"] == latest["current_profile"],
                   "Current application search settings changed since baseline")
-        profiles = refinement.profiles(profiles["current"])
+        if args.refine:
+            profiles = refinement.profiles(profiles["current"])
+        else:
+            profiles = diagnosis.profiles(profiles["current"])
 
     def reclaim():
         state = static()
@@ -408,8 +435,10 @@ def main():
         minimum_host=bounded.MIN_HOST_LAUNCH, minimum_reclaim_host=8*a.GIB,
         reclaim=reclaim, report=p.say)
     journal = a.Journal(journal_path)
-    journal.add("search_refinement_start" if args.refine else "search_acceptance_start",
-                **({"previous_acceptance": latest} if args.refine else {}),
+    journal.add("search_diagnosis_start" if args.diagnose else
+                "search_refinement_start" if args.refine else "search_acceptance_start",
+                **({"previous_refinement": latest} if args.diagnose else
+                   {"previous_acceptance": latest} if args.refine else {}),
                 identity=identity, expected=expected,
                 baseline=vars(baseline), max_growth_gib=LIMIT,
                 continuation_sha256=prior["sha256"], trigger_sha256=prior["trigger_sha256"],
@@ -424,6 +453,7 @@ def main():
     slow_started = False
     start_attempted = False
     report = None
+    local_review = None
     try:
         fast.thread.start()
         def guarded_poll():
@@ -452,7 +482,11 @@ def main():
         info, before_mem = verify_live(watch, cfg, expected)
         journal.add("search_collection_verified", info=info, memory=before_mem)
         p.say("LIVE GREEN, IDLE, EXACT COUNT: PASS")
-        results = benchmark(watch, cases, profiles, refine=args.refine)
+        if args.diagnose:
+            results, local_review = diagnosis.run(watch, cases, profiles["current"],
+                                                  args.project_root, point_records)
+        else:
+            results = benchmark(watch, cases, profiles, refine=args.refine)
         info, after_mem = verify_live(watch, cfg, expected)
         check = a.index_check(args.project_root, expected)
         q.verify_index_check(check, expected)
@@ -478,6 +512,16 @@ def main():
                 "First/repeat queries, not guaranteed cold cache",
                 "Qdrant only; embedding generation and hybrid SQL/ranking excluded from latency",
                 "Concurrency deferred until profile selection; normal start and checkpoint remain separate"]
+        if args.diagnose:
+            report.update(status="hybrid_diagnosis_measured",previous_refinement=latest,
+                          local_review_filename=diagnosis.REVIEW)
+            report["limitations"] = [
+                "Five fixed queries, one hybrid call per profile, not a latency SLA",
+                "Actual installed search pipeline, fixed precomputed embeddings exclude inference time",
+                "Equal application candidate limit, only query-time quantization override differs",
+                "Exact top100 reference and original Float32 cosine; ties may extend beyond 100",
+                "Source overlap is not judged business relevance; review local results separately",
+                "No normal startup, graph rebuild, production GO or backup replacement"]
         journal.add("benchmark_verified", result=report)
         watch.check()
     except BaseException as exc:
@@ -512,17 +556,26 @@ def main():
     watch.check()
     p.require(report is not None, "Benchmark incomplete")
     report["container_stopped"] = True
+    if args.diagnose:
+        p.require(local_review is not None, "Missing local review")
+        with review_path.open("x",encoding="utf-8") as handle:
+            json.dump(local_review,handle,ensure_ascii=False,indent=2,allow_nan=False)
     with output.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, allow_nan=False)
-    journal.add("vector_refinement_complete" if args.refine else "vector_benchmark_complete",
+    journal.add("hybrid_diagnosis_complete" if args.diagnose else
+                "vector_refinement_complete" if args.refine else "vector_benchmark_complete",
                 report=str(output), report_sha256=lm.sha(output.read_bytes()), container_stopped=True,
                 production_go=False)
-    p.say("VECTOR REFINEMENT COMPLETE; QDRANT STOPPED" if args.refine else
+    p.say("HYBRID DIAGNOSIS COMPLETE; QDRANT STOPPED" if args.diagnose else
+          "VECTOR REFINEMENT COMPLETE; QDRANT STOPPED" if args.refine else
           "VECTOR BENCHMARK COMPLETE; QDRANT STOPPED")
     p.say("REPORT: "+str(output))
-    for name, item in report["results"]["profiles"].items():
-        p.say(f"{name}: quality_gate={item['quality']['pass']} "
-              f"repeat_p95_ms={item['latency']['repeat']['p95_ms']}")
+    if args.diagnose:
+        p.say("LOCAL PRIVATE REVIEW (DO NOT UPLOAD): "+str(review_path))
+    else:
+        for name, item in report["results"]["profiles"].items():
+            p.say(f"{name}: quality_gate={item['quality']['pass']} "
+                  f"repeat_p95_ms={item['latency']['repeat']['p95_ms']}")
 
 
 if __name__ == "__main__":
