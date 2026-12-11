@@ -31,13 +31,13 @@
     "packages/security/redaction.py": "9487589a6fbbfc10af2d78ca7f3331daa559d496",
     "packages/storage.py": "b0a4cf1d54928f52285b6aaa589927d9eefa5de6",
     "pyproject.toml": "b4da5cc0822258fb1d05ac12166a500a0e60dba4",
-    "skills/workmind-retrieval/SKILL.md": "bcba6b4992228e200755ba7d33223918b8a5155f",
+    "skills/workmind-retrieval/SKILL.md": "bfd9208610f0fd7563cb1bb336b691c4563a6a80",
     "skills/workmind-retrieval/agents/openai.yaml": "b00795b116a71394575a874a612fff38d4ba217d",
-    "skills/workmind-retrieval/references/mcp-contract.md": "f9357815a174629d61cf158574116ca7e9860448",
-    "skills/workmind-retrieval/references/workflows.md": "97910b7b3cf60e99ce6c79af3d7a1384df3685b8"
+    "skills/workmind-retrieval/references/mcp-contract.md": "be9834045dd97cdc39ec1a281716d4052f77d631",
+    "skills/workmind-retrieval/references/workflows.md": "d4d67357ac82d0b4e4ada3a3c95c045238a7c368"
   },
   "format_version": 1,
-  "review": "Initial repository integration: reviewed retrieval skill against all 25 MCP tool signatures and source, search, knowledge, evidence and audit contracts. Documented release_workmind_extraction_job reason default; retained retrieval workflows and safety rules.",
+  "review": "Require complete email citation metadata (timestamp with explicit provenance/time zone, sender, exact subject and source ref), including attachment parents; reviewed actual sent_at/received_at/date and source identity fields. Added acceptance scenarios. MCP signatures and application runtime unchanged.",
   "tools": {
     "apply_workmind_extraction_job": {
       "job_id": {
