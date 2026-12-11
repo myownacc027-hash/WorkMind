@@ -57,6 +57,8 @@ model acceptance.
 
 ## OpenSpec
 
-OpenSpec is not installed/configured by this change. If adopted later, make
-the skill contract review an explicit requirement and task for any
-agent-facing behavior change. Retain the independent executable guard.
+OpenSpec is configured in the repository. Any material agent-facing behavior
+change must include the skill contract review and its acceptance in the same
+OpenSpec change, as required by `openspec/specs/change-governance/spec.md`.
+Follow [the OpenSpec workflow](openspec-workflow.md). Retain the independent
+executable guard; OpenSpec structural validation does not replace it.
