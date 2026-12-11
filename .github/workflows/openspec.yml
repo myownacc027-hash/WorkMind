@@ -1,0 +1,32 @@
+name: WorkMind OpenSpec
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: '1'
+  OPENSPEC_TELEMETRY: '0'
+
+jobs:
+  openspec-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+      - name: Install pinned OpenSpec CLI
+        shell: bash
+        run: |
+          version="$(cat openspec/cli-version.txt)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm install --global --no-audit --no-fund "@fission-ai/openspec@${version}"
+          openspec --version
+      - name: Validate specifications and proposed changes
+        run: openspec validate --all --strict --no-interactive
+      - name: Validate archived change completion
+        run: openspec validate --archived --no-interactive

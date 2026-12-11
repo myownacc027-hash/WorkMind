@@ -5,6 +5,13 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from apps.mcp_server.audit import audited_tool
+from apps.mcp_server.email_analytics import (
+    EmailAnalyticsFilters,
+    GroupBy,
+    aggregate_emails,
+    count_emails,
+    list_emails,
+)
 from packages.knowledge.extraction import (
     apply_validated_extraction_job,
     extraction_status,
@@ -44,13 +51,18 @@ mcp = FastMCP(
     instructions=(
         "Read access to the user's local WorkMind archive and controlled "
         "write access to the derived structured-knowledge layer. "
-        "Use search_workmind first: it combines semantic and lexical "
+        "For exact archive counts, metadata lists or grouped statistics, use "
+        "count_workmind_emails, list_workmind_emails or aggregate_workmind_emails. "
+        "Their common filters are independent of Qdrant. Distinguish archived "
+        "counts from live Outlook and unknown or conflicting mail direction. "
+        "Use search_workmind first for content questions: it combines semantic and lexical "
         "search across emails, attachments, and imported documents, groups duplicate chunks, "
         "and prioritizes exact identifiers. Use get_workmind_context_bundle "
         "before detailed conclusions to load the source, parent email, "
         "conversation thread, and sibling attachments. Legacy search "
         "tools remain available for narrow diagnostics. Cite every "
-        "source_ref and matched chunk_id used in an answer. "
+        "source_ref and matched chunk_id used in an answer; for exact statistics, "
+        "cite the applied filters, archive scope and snapshot instead of inventing chunk IDs. "
         "Separate direct statements, indirect reports, notifications, "
         "and your "
         "own inferences. Do not present an inference as a source fact. "
@@ -121,6 +133,64 @@ def search_workmind(
             date_to=date_to,
             snippets_per_source=snippets_per_source,
         )
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool()
+@audited_tool("count_workmind_emails")
+def count_workmind_emails(
+    filters: EmailAnalyticsFilters | None = None,
+) -> dict[str, Any]:
+    """Count unique archived email messages exactly, not ranked search hits.
+
+    Filters are shared with list and aggregate. No text query is required.
+    Date-only bounds are local dates in filters.timezone; date_to is exclusive.
+    For received-mail questions use received_at and incoming direction.
+    Direction is relative to the configured or explicitly confirmed mailbox
+    address; unknown and conflicting messages are not silently included.
+    """
+    try:
+        return count_emails(filters)
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool()
+@audited_tool("list_workmind_emails")
+def list_workmind_emails(
+    filters: EmailAnalyticsFilters | None = None,
+    page_size: int = 50,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """List bounded email metadata pages, including exact subject and timestamps.
+
+    Use the returned next_cursor with identical filters while has_more is true.
+    Page size is 1..100. The cursor is valid in this MCP process only.
+    Each call has a separate archive snapshot; concurrent sync can change rows.
+    No message bodies or Qdrant results are returned.
+    """
+    try:
+        return list_emails(filters, page_size, cursor)
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool()
+@audited_tool("aggregate_workmind_emails")
+def aggregate_workmind_emails(
+    group_by: GroupBy,
+    filters: EmailAnalyticsFilters | None = None,
+    group_limit: int = 100,
+) -> dict[str, Any]:
+    """Calculate exact grouped archive statistics and a separate total count.
+
+    Group limit is 1..200. groups_truncated means more groups exist, not
+    approximate counts. Recipient and folder groups can overlap; do not sum
+    them as the unique email count. Calendar groups use filters.timezone.
+    """
+    try:
+        return aggregate_emails(group_by, filters, group_limit)
     except Exception as exc:
         return _error(exc)
 

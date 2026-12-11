@@ -1,0 +1,520 @@
+{
+  "files": {
+    "apps/mcp_server/__init__.py": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "apps/mcp_server/audit.py": "97bca02529718d70c8ee45aefbf3053955b63718",
+    "apps/mcp_server/audit_status.py": "e188c8996a687fe34e65f8c90073bb01382cab30",
+    "apps/mcp_server/check.py": "3cf13e4a8238472de7ddc37e31c9142b27a5b868",
+    "apps/mcp_server/email_analytics.py": "4b16cb6381486694e4891daa3f7dbc01355d74ee",
+    "apps/mcp_server/server.py": "66db31ed08a923d7a208f1ec6c39e0ec57c67f46",
+    "apps/mcp_server/services.py": "02cfd7f8843cac44ede47446f494e0d00eb22f9c",
+    "packages/common/config.py": "843d43257388b9736299ab4f10966ae4d2e89103",
+    "packages/database/models.py": "8060d9d636d20cc7b4e808c35f37ff372fbcd720",
+    "packages/database/session.py": "aecbfad8c12c7cf256c0f29f89dd2e76388b4f66",
+    "packages/knowledge/__init__.py": "c9249e106e7974ed640ebab124504e541f84fabd",
+    "packages/knowledge/deepseek_provider.py": "c9fff4a6173a998b26bb6193c33cdb1ad1b7a1b7",
+    "packages/knowledge/extraction.py": "399c37e6bf4c5c6bdc03a195864bca56b40548ed",
+    "packages/knowledge/extraction_schema.py": "eb5b4b8fb61bd2336dcab2e7fefa14c20cad10b4",
+    "packages/knowledge/identity_resolution.py": "f7e96fa53624893b41b540e93e1e26229853aa3b",
+    "packages/knowledge/obsidian_apply.py": "dbc3b2e30f9f3baae03bc1a734e3569bfcd920b2",
+    "packages/knowledge/obsidian_export.py": "3a7d785a49a2b6ce2cac997c10af93d8bcb6ab5a",
+    "packages/knowledge/obsidian_navigation.py": "5e15f7dc7cfe57bbc30f5c455fb8cf49d3db607b",
+    "packages/knowledge/obsidian_projection.py": "703f59459e264af1d8b2e45be733bc3f4b68a2bb",
+    "packages/knowledge/openai_provider.py": "64f943432a0742210103562d8471af3619bbb2d9",
+    "packages/knowledge/service.py": "846686968dfd4eccdc5083d0bff9a2b2600b9ad0",
+    "packages/knowledge/temporal.py": "e782d85721eb9d04284f4bed81eb9ba243dfadda",
+    "packages/processing/embeddings.py": "caed540880ada5183493b9413ae6b4e2cb15fb0d",
+    "packages/search/__init__.py": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "packages/search/hybrid.py": "b51b05829a506a90317a222931551a46bee284cf",
+    "packages/search/indexer.py": "adc7a081f56ff83a02360428290993e18c566c77",
+    "packages/search/qdrant.py": "88accab629475a4e731e2d30ec644a123ce80c48",
+    "packages/search/ranking.py": "a4f9e1962ce0e31d9926691315030764aa6d7153",
+    "packages/search/read_retry.py": "c6dcb5c1865063d307087479ceeb984722147d4e",
+    "packages/security/redaction.py": "9487589a6fbbfc10af2d78ca7f3331daa559d496",
+    "packages/storage.py": "b0a4cf1d54928f52285b6aaa589927d9eefa5de6",
+    "pyproject.toml": "b4da5cc0822258fb1d05ac12166a500a0e60dba4",
+    "skills/workmind-retrieval/SKILL.md": "058c5ef9ef5ef3f2914a8824f39f048f971ea8a3",
+    "skills/workmind-retrieval/agents/openai.yaml": "b00795b116a71394575a874a612fff38d4ba217d",
+    "skills/workmind-retrieval/references/mcp-contract.md": "6361f196220e1f699702cab7b2e13af5d96f1034",
+    "skills/workmind-retrieval/references/workflows.md": "dad0b0b413c158636ecdb6ee993672198b000682"
+  },
+  "format_version": 1,
+  "review": "Add three PostgreSQL-only archive analytics tools with shared strict metadata filters, exact unique-message count, process-bound keyset pagination, grouped statistics, explicit archive/time/direction scope, and honest coverage. Reviewed canonical retrieval routing, metadata citation rules, nested filter contract, response semantics, and acceptance scenarios. Existing tool signatures unchanged. No database or index migration. Preserved content-search routing wording for existing source-contract tests; added stdio and concurrent-pagination tests.",
+  "tools": {
+    "aggregate_workmind_emails": {
+      "filters": {
+        "default": null,
+        "required": false
+      },
+      "group_by": {
+        "required": true
+      },
+      "group_limit": {
+        "default": 100,
+        "required": false
+      }
+    },
+    "apply_workmind_extraction_job": {
+      "job_id": {
+        "required": true
+      }
+    },
+    "count_workmind_emails": {
+      "filters": {
+        "default": null,
+        "required": false
+      }
+    },
+    "extract_workmind_knowledge": {
+      "apply": {
+        "default": false,
+        "required": false
+      },
+      "bundle_json": {
+        "required": true
+      }
+    },
+    "get_attachment_by_id": {
+      "max_text_chars": {
+        "default": 100000,
+        "required": false
+      },
+      "source_id": {
+        "required": true
+      }
+    },
+    "get_attachment_list": {
+      "source_id": {
+        "required": true
+      }
+    },
+    "get_document_by_id": {
+      "max_text_chars": {
+        "default": 100000,
+        "required": false
+      },
+      "source_id": {
+        "required": true
+      }
+    },
+    "get_email_by_id": {
+      "include_html": {
+        "default": false,
+        "required": false
+      },
+      "max_body_chars": {
+        "default": 50000,
+        "required": false
+      },
+      "source_id": {
+        "required": true
+      }
+    },
+    "get_email_thread": {
+      "max_body_chars_per_message": {
+        "default": 20000,
+        "required": false
+      },
+      "source_id": {
+        "required": true
+      }
+    },
+    "get_workmind_claims": {
+      "entity_ref_or_id": {
+        "required": true
+      },
+      "entity_type": {
+        "default": null,
+        "required": false
+      },
+      "evidence_type": {
+        "default": null,
+        "required": false
+      },
+      "include_conflicts": {
+        "default": true,
+        "required": false
+      },
+      "include_evidence": {
+        "default": true,
+        "required": false
+      },
+      "include_excerpt": {
+        "default": false,
+        "required": false
+      },
+      "include_relations": {
+        "default": false,
+        "required": false
+      },
+      "limit": {
+        "default": 200,
+        "required": false
+      },
+      "predicate": {
+        "default": null,
+        "required": false
+      },
+      "status": {
+        "default": null,
+        "required": false
+      }
+    },
+    "get_workmind_context_bundle": {
+      "evidence_limit": {
+        "default": 5,
+        "required": false
+      },
+      "include_thread": {
+        "default": true,
+        "required": false
+      },
+      "max_attachment_text_chars": {
+        "default": 12000,
+        "required": false
+      },
+      "max_body_chars": {
+        "default": 6000,
+        "required": false
+      },
+      "max_body_chars_per_thread_message": {
+        "default": 2000,
+        "required": false
+      },
+      "max_thread_messages": {
+        "default": 8,
+        "required": false
+      },
+      "query": {
+        "default": null,
+        "required": false
+      },
+      "source_ref_or_id": {
+        "required": true
+      },
+      "source_type": {
+        "default": null,
+        "required": false
+      }
+    },
+    "get_workmind_entity": {
+      "entity_ref_or_id": {
+        "required": true
+      },
+      "entity_type": {
+        "default": null,
+        "required": false
+      },
+      "include_claims": {
+        "default": true,
+        "required": false
+      },
+      "include_evidence": {
+        "default": true,
+        "required": false
+      },
+      "include_excerpt": {
+        "default": false,
+        "required": false
+      },
+      "include_relations": {
+        "default": true,
+        "required": false
+      },
+      "include_timeline": {
+        "default": true,
+        "required": false
+      }
+    },
+    "get_workmind_extraction_batch": {
+      "lease_minutes": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 3,
+        "required": false
+      }
+    },
+    "get_workmind_extraction_status": {},
+    "get_workmind_knowledge_status": {},
+    "get_workmind_relations": {
+      "direction": {
+        "default": "both",
+        "required": false
+      },
+      "entity_ref_or_id": {
+        "required": true
+      },
+      "entity_type": {
+        "default": null,
+        "required": false
+      },
+      "include_evidence": {
+        "default": true,
+        "required": false
+      },
+      "include_excerpt": {
+        "default": false,
+        "required": false
+      },
+      "limit": {
+        "default": 200,
+        "required": false
+      },
+      "relation_type": {
+        "default": null,
+        "required": false
+      },
+      "status": {
+        "default": null,
+        "required": false
+      }
+    },
+    "get_workmind_status": {},
+    "get_workmind_status_history": {
+      "as_of": {
+        "default": null,
+        "required": false
+      },
+      "entity_ref_or_id": {
+        "required": true
+      },
+      "entity_type": {
+        "default": null,
+        "required": false
+      },
+      "include_evidence": {
+        "default": true,
+        "required": false
+      },
+      "include_excerpt": {
+        "default": false,
+        "required": false
+      },
+      "limit": {
+        "default": 200,
+        "required": false
+      },
+      "predicate": {
+        "default": "current_status",
+        "required": false
+      }
+    },
+    "get_workmind_timeline": {
+      "date_from": {
+        "default": null,
+        "required": false
+      },
+      "date_to": {
+        "default": null,
+        "required": false
+      },
+      "entity_ref_or_id": {
+        "required": true
+      },
+      "entity_type": {
+        "default": null,
+        "required": false
+      },
+      "include_evidence": {
+        "default": true,
+        "required": false
+      },
+      "include_excerpt": {
+        "default": false,
+        "required": false
+      },
+      "limit": {
+        "default": 500,
+        "required": false
+      }
+    },
+    "list_workmind_emails": {
+      "cursor": {
+        "default": null,
+        "required": false
+      },
+      "filters": {
+        "default": null,
+        "required": false
+      },
+      "page_size": {
+        "default": 50,
+        "required": false
+      }
+    },
+    "release_workmind_extraction_job": {
+      "job_id": {
+        "required": true
+      },
+      "lease_token": {
+        "required": true
+      },
+      "reason": {
+        "default": "released by agent",
+        "required": false
+      },
+      "retry": {
+        "default": true,
+        "required": false
+      }
+    },
+    "search_attachments": {
+      "date_from": {
+        "default": null,
+        "required": false
+      },
+      "date_to": {
+        "default": null,
+        "required": false
+      },
+      "filename": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 10,
+        "required": false
+      },
+      "min_score": {
+        "default": 0,
+        "required": false
+      },
+      "query": {
+        "required": true
+      },
+      "sender": {
+        "default": null,
+        "required": false
+      }
+    },
+    "search_attachments_exact": {
+      "filename": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 20,
+        "required": false
+      },
+      "query": {
+        "required": true
+      }
+    },
+    "search_emails": {
+      "date_from": {
+        "default": null,
+        "required": false
+      },
+      "date_to": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 10,
+        "required": false
+      },
+      "min_score": {
+        "default": 0,
+        "required": false
+      },
+      "query": {
+        "required": true
+      },
+      "sender": {
+        "default": null,
+        "required": false
+      }
+    },
+    "search_exact": {
+      "date_from": {
+        "default": null,
+        "required": false
+      },
+      "date_to": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 20,
+        "required": false
+      },
+      "query": {
+        "required": true
+      },
+      "sender": {
+        "default": null,
+        "required": false
+      },
+      "subject_only": {
+        "default": false,
+        "required": false
+      }
+    },
+    "search_workmind": {
+      "date_from": {
+        "default": null,
+        "required": false
+      },
+      "date_to": {
+        "default": null,
+        "required": false
+      },
+      "filename": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 10,
+        "required": false
+      },
+      "min_score": {
+        "default": 0,
+        "required": false
+      },
+      "mode": {
+        "default": "hybrid",
+        "required": false
+      },
+      "query": {
+        "required": true
+      },
+      "sender": {
+        "default": null,
+        "required": false
+      },
+      "snippets_per_source": {
+        "default": 3,
+        "required": false
+      },
+      "source_type": {
+        "default": "all",
+        "required": false
+      }
+    },
+    "search_workmind_entities": {
+      "entity_type": {
+        "default": null,
+        "required": false
+      },
+      "limit": {
+        "default": 20,
+        "required": false
+      },
+      "query": {
+        "required": true
+      }
+    },
+    "validate_workmind_extraction_job": {
+      "bundle_json": {
+        "required": true
+      },
+      "job_id": {
+        "required": true
+      },
+      "lease_token": {
+        "required": true
+      }
+    }
+  }
+}
