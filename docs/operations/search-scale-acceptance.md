@@ -35,3 +35,30 @@ active during query execution. A non-green or non-idle collection is
 not repaired automatically. Stop and inspect. Full test suite runs first
 in the Windows runner. A new exclusive journal and report cannot overwrite
 a previous attempt.
+
+
+## Refinement after the first full-collection measurements
+
+The first acceptance benchmark completed without a resource or integrity
+failure, but neither search profile met the existing quality gate.
+The next read-only stage requires the previous report digest and matching
+complete journal, latest container lifecycle and persisted config.
+It leaves the prior report/journal intact and writes a new exclusive
+refinement report/journal. Same WSL12/100 GiB cumulative VHDX policy,
+same temporary no_populate configuration, same exact container and
+checkpoint. No collection writes.
+
+Repeat all 12 original scenarios and four previously unmeasured
+full-scale scenarios (supplier, placement, picking, shortage).
+Nine search profiles: current, original INT8 r2, Float32 ANN at ef2048 and
+ef8192, INT8 r4 at ef2048, INT8 r2 at ef4096 and ef8192, and INT8 r4 at
+ef8192 with limits 250 and 500. Comparisons at equal candidate limit
+isolate query-time settings; Float32 ANN uses the same existing graph
+and is not evidence about an independently built original-vector graph.
+Keep the three-call first/repeat measurement and exact Float32 references
+for each case. Rotate profile order. Defer more concurrent tests until
+a profile is selected. Preserve top-30 cosine and source recall metrics
+and add recall of exact top-30 IDs/sources anywhere in the returned pool,
+unique source counts, and reference score thresholds. Pool source recall
+is not a tie-aware measure of business relevance. No automatic selection,
+production GO, normal startup or backup replacement.

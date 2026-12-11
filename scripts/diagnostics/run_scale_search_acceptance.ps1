@@ -20,11 +20,16 @@ param(
     [string] $ContinuationSha256,
     [Parameter(Mandatory = $true)]
     [string] $TriggerSha256,
+    [switch] $Refine,
+    [string] $AcceptanceSha256,
     [switch] $Apply
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ([bool]$Refine -ne [bool]$AcceptanceSha256) {
+    throw 'Refine requires AcceptanceSha256; base acceptance does not'
+}
 $stage = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $python = Join-Path $ProjectRoot '.venv\Scripts\python.exe'
 $reportRoot = (Resolve-Path -LiteralPath $ReportDirectory).Path
@@ -73,7 +78,7 @@ try {
     $oldEncoding = $env:PYTHONIOENCODING
     try {
         $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
-        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py tests/test_scale_migration_disk_rehearsal.py tests/test_scale_migration_disk_source_id.py tests/test_scale_migration_disk_quantization.py tests/test_scale_migration_disk_continue.py tests/test_scale_migration_launch_memory.py tests/test_scale_search_acceptance_core.py
+        & $python -m pytest -q tests/test_quantization_pilot.py tests/test_scale_migration_rehearsal.py tests/test_scale_migration_apply.py tests/test_scale_migration_resume.py tests/test_scale_migration_low_memory.py tests/test_scale_migration_bounded.py tests/test_scale_migration_disk_rehearsal.py tests/test_scale_migration_disk_source_id.py tests/test_scale_migration_disk_quantization.py tests/test_scale_migration_disk_continue.py tests/test_scale_migration_launch_memory.py tests/test_scale_search_acceptance_core.py tests/test_scale_search_refinement_core.py
         if ($LASTEXITCODE -ne 0) {
             throw 'Migration tests failed'
         }
@@ -89,6 +94,7 @@ try {
             '--continuation-sha256', $ContinuationSha256,
             '--trigger-sha256', $TriggerSha256
         )
+        if ($Refine) { $pilotArgs += @('--refine', '--acceptance-sha256', $AcceptanceSha256) }
         if ($Apply) { $pilotArgs += '--apply' }
         & $python @pilotArgs
         if ($LASTEXITCODE -ne 0) {

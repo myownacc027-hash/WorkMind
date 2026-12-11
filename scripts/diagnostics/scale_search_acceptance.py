@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -26,6 +27,7 @@ from scripts.diagnostics import scale_migration_low_memory as lm
 from scripts.diagnostics import scale_migration_rehearsal as r
 from scripts.diagnostics import scale_migration_resume as prev
 from scripts.diagnostics import scale_search_acceptance_core as core
+from scripts.diagnostics import scale_search_refinement_core as refinement
 
 p = a.p
 LIMIT = 100
@@ -33,6 +35,9 @@ JOURNAL = "search-scale-live-acceptance-low-memory.jsonl"
 REPORT = "search-scale-live-acceptance-low-memory.json"
 TRIGGER = "search-scale-live-migration-disk-quantization-trigger.jsonl"
 CONFIRMATION = "ACCEPT SEARCH workmind_chunks"
+REFINEMENT_JOURNAL = "search-scale-live-refinement-low-memory.jsonl"
+REFINEMENT_REPORT = "search-scale-live-refinement-low-memory.json"
+REFINEMENT_CONFIRMATION = "REFINE SEARCH workmind_chunks"
 
 
 def prior_evidence(args, start, recovery):
@@ -129,7 +134,7 @@ print(json.dumps({'model':s.embedding_model,'ef':s.hybrid_search_hnsw_ef,
                   'limit':min(max(s.hybrid_search_candidate_limit,300),2000),
                   'vectors':out}, allow_nan=False))
 """
-    p.say("EMBEDDING: generating 12 fixed query vectors using installed local model")
+    p.say(f"EMBEDDING: generating {len(cases)} fixed query vectors using installed local model")
     run = subprocess.run([sys.executable, "-c", code], cwd=root,
                          input=json.dumps([case["text"] for case in cases], ensure_ascii=True),
                          capture_output=True, encoding="utf-8", timeout=300,
@@ -147,7 +152,7 @@ print(json.dumps({'model':s.embedding_model,'ef':s.hybrid_search_hnsw_ef,
                         {"ignore": False, "rescore": True, "oversampling": 2.0}}}
 
 
-def query(watch, case, profile, *, exact=False):
+def query(watch, case, profile, *, exact=False, full=False):
     watch.check()
     body = core.body(case["vector"], case, profile, exact=exact)
     deadline = 600 if exact else 120
@@ -158,7 +163,7 @@ def query(watch, case, profile, *, exact=False):
     watch.check()
     p.require(reply["status"] == "ok", "Search API failure")
     points = core.normalize(reply["result"]["points"], case, body["limit"], exact=exact)
-    return points[:30], elapsed, len(points)
+    return points if full else points[:30], elapsed, len(points)
 
 
 def point_records(watch, points):
@@ -205,40 +210,52 @@ def verify_live(watch, cfg, expected):
     return info, mem
 
 
-def benchmark(watch, cases, profiles):
+def benchmark(watch, cases, profiles, *, refine=False):
     candidates = {}
-    times = {key: {"first": [], "repeat": [], "concurrent": [], "wall": []} for key in profiles}
+    times = {key: ({"first": [], "repeat": []} if refine else
+                   {"first": [], "repeat": [], "concurrent": [], "wall": []})
+             for key in profiles}
     exact_times = []
     per_query = {key: [] for key in profiles}
     # All sequential ANN measurements before exact full scans.
     for i, case in enumerate(cases):
-        order = list(profiles) if i % 2 == 0 else list(reversed(profiles))
+        if refine:
+            names = list(profiles)
+            offset = i % len(names)
+            order = names[offset:] + names[:offset]
+            if (i // len(names)) % 2:
+                order.reverse()
+            p.say(f"REFINEMENT QUERY {i+1}/{len(cases)} {case['id']}")
+        else:
+            order = list(profiles) if i % 2 == 0 else list(reversed(profiles))
         for name in order:
             attempts = []
             for run in range(3):
-                pts, ms, n = query(watch, case, profiles[name])
+                pts, ms, n = query(watch, case, profiles[name], full=refine)
                 attempts.append(pts)
                 times[name]["first" if run == 0 else "repeat"].append(ms)
                 watch.journal.add("ann_measurement", query=case["id"], profile=name,
                                   run=run, ms=ms, candidates=n)
                 p.say(f"ANN {case['id']} {name} run={run+1}/3 {ms:.0f} ms n={n}")
             candidates[case["id"], name] = attempts
-    # Two independent concurrent requests, repeated for three pairs per profile.
-    for name in profiles:
-        for i in (0, 4, 10):
-            watch.check()
-            start = time.perf_counter()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(query, watch, case, profiles[name])
-                           for case in cases[i:i+2]]
-                pair = [f.result() for f in futures]
-            wall = (time.perf_counter()-start)*1000
-            values = [x[1] for x in pair]
-            times[name]["concurrent"].extend(values)
-            times[name]["wall"].append(wall)
-            watch.journal.add("parallel_measurement", profile=name,
-                              queries=[case["id"] for case in cases[i:i+2]], ms=values, wall_ms=wall)
-            p.say(f"PARALLEL {name} pair={i} wall={wall:.0f} ms")
+    # Concurrency is already measured; defer re-testing to the selected profile.
+    if not refine:
+        # Two independent concurrent requests, repeated for three pairs per profile.
+        for name in profiles:
+            for i in (0, 4, 10):
+                watch.check()
+                start = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(query, watch, case, profiles[name])
+                               for case in cases[i:i+2]]
+                    pair = [f.result() for f in futures]
+                wall = (time.perf_counter()-start)*1000
+                values = [x[1] for x in pair]
+                times[name]["concurrent"].extend(values)
+                times[name]["wall"].append(wall)
+                watch.journal.add("parallel_measurement", profile=name,
+                                  queries=[case["id"] for case in cases[i:i+2]], ms=values, wall_ms=wall)
+                p.say(f"PARALLEL {name} pair={i} wall={wall:.0f} ms")
     # Full Float32 reference, same filter, no approximation or quantization.
     for index, case in enumerate(cases, 1):
         p.say(f"EXACT FLOAT32 {index}/{len(cases)} {case['id']} START")
@@ -247,7 +264,7 @@ def benchmark(watch, cases, profiles):
         rows = list(ref)
         for name in profiles:
             for attempt in candidates[case["id"], name]:
-                rows.extend(attempt)
+                rows.extend(attempt[:30])
         records = point_records(watch, rows)
         p.require(all(abs(p.cosine(records[x["id"]][0], case["vector"])-x["score"]) <= 1e-5
                       for x in ref), "Exact score not confirmed by original cosine")
@@ -257,14 +274,29 @@ def benchmark(watch, cases, profiles):
                            for attempt in candidates[case["id"], name]]
             row = {"query": case["id"], **{key: min(item[key] for item in all_quality)
                                            for key in all_quality[0]}}
+            if refine:
+                pools = [refinement.pool_metrics(ref, attempt)
+                         for attempt in candidates[case["id"], name]]
+                row.update({key: min(item[key] for item in pools) for key in pools[0]})
+                row.update(reference_score_at_10=ref[9]["score"],
+                           reference_score_at_30=ref[29]["score"])
             per_query[name].append(row)
             watch.journal.add("quality_measurement", profile=name, exact_ms=ms, **row)
             p.say(f"QUALITY {case['id']} {name} exact={ms:.0f} ms "
                   f"tie@10={row['tie_aware_recall@10']:.2f} tie@30={row['tie_aware_recall@30']:.2f}")
-    return {"exact_ms": core.timings(exact_times), "profiles": {
+    result = {"exact_ms": core.timings(exact_times), "profiles": {
         name: {"params": profile, "latency": {k: core.timings(v) for k,v in times[name].items()},
                "quality": core.quality_gate(per_query[name]), "per_query": per_query[name]}
         for name, profile in profiles.items()}}
+    if refine:
+        for name, item in result["profiles"].items():
+            rows = per_query[name]
+            item["candidate_pool"] = {key: {
+                "mean": statistics.mean(row[key] for row in rows),
+                "min": min(row[key] for row in rows)}
+                for key in ("pool_id_recall@30", "pool_source_recall@30",
+                            "pool_unique_sources", "top30_unique_sources")}
+    return result
 
 
 def main():
@@ -275,10 +307,14 @@ def main():
     for key in ("recovery-sha256", "continuation-sha256", "trigger-sha256"):
         parser.add_argument("--"+key, required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--refine", action="store_true")
+    parser.add_argument("--acceptance-sha256")
     args = parser.parse_args()
+    p.require(args.refine == bool(args.acceptance_sha256),
+              "Refinement requires the previous acceptance report SHA256")
     directory = args.report.parent
-    output = directory / REPORT
-    journal_path = directory / JOURNAL
+    output = directory / (REFINEMENT_REPORT if args.refine else REPORT)
+    journal_path = directory / (REFINEMENT_JOURNAL if args.refine else JOURNAL)
     stop_file = directory / "search-scale-live-migration.stop"
     p.require(not output.exists() and not journal_path.exists() and not stop_file.exists(),
               "Prior acceptance or operator stop exists; inspect before retry")
@@ -287,7 +323,16 @@ def main():
     identity, expected = start["identity"], args.expected_points
     cp = r.checkpoint_metadata(args.checkpoint, expected)
     cfg = prior["config"]
-    persisted = None
+    previous_report = directory / REPORT
+    previous_journal = directory / JOURNAL
+    latest = None
+    if args.refine:
+        latest = refinement.previous_acceptance(
+            previous_report.read_bytes(), previous_journal.read_bytes(),
+            report_sha=args.acceptance_sha256, report_path=previous_report,
+            prior=prior, start=start, expected=expected)
+        q.verify_index_check(json.loads(previous_report.read_bytes())["index_check"], expected)
+    persisted = latest["persisted_sha"] if latest is not None else None
 
     def poll():
         p.require(not stop_file.exists(), "Operator stop requested")
@@ -301,7 +346,11 @@ def main():
         p.require(lm.sha((directory / cont.JOURNAL).read_bytes()) == prior["sha256"]
                   and lm.sha((directory / TRIGGER).read_bytes()) == prior["trigger_sha256"],
                   "Acceptance input changed")
-        state = verify_stopped(prior, max_growth_gib=LIMIT)
+        if latest is not None:
+            p.require(lm.sha(previous_report.read_bytes()) == latest["report_sha256"]
+                      and lm.sha(previous_journal.read_bytes()) == latest["journal_sha256"],
+                      "Previous acceptance evidence changed")
+        state = verify_stopped(latest if latest is not None else prior, max_growth_gib=LIMIT)
         digest = cont.verify_persisted(identity, cfg)
         # Exact config semantics are checked by verify_persisted. The manual
         # empty optimizer PATCH may have reserialized the JSON since the
@@ -331,9 +380,18 @@ def main():
         p.say("PREFLIGHT ONLY; QDRANT NOT STARTED")
         return
     cases = cases_for(prior)
-    p.require(input("Type "+CONFIRMATION+" to proceed: ").strip() == CONFIRMATION,
+    if args.refine:
+        cases += refinement.extra_cases(p.REFINE_QUERIES)
+        p.require(len(cases) == 16 and len({case["id"] for case in cases}) == 16,
+                  "Unexpected refinement query inventory")
+    confirmation = REFINEMENT_CONFIRMATION if args.refine else CONFIRMATION
+    p.require(input("Type "+confirmation+" to proceed: ").strip() == confirmation,
               "Cancelled; Qdrant not started")
     profiles = embeddings(args.project_root, cases)
+    if args.refine:
+        p.require(profiles["current"] == latest["current_profile"],
+                  "Current application search settings changed since baseline")
+        profiles = refinement.profiles(profiles["current"])
 
     def reclaim():
         state = static()
@@ -350,7 +408,9 @@ def main():
         minimum_host=bounded.MIN_HOST_LAUNCH, minimum_reclaim_host=8*a.GIB,
         reclaim=reclaim, report=p.say)
     journal = a.Journal(journal_path)
-    journal.add("search_acceptance_start", identity=identity, expected=expected,
+    journal.add("search_refinement_start" if args.refine else "search_acceptance_start",
+                **({"previous_acceptance": latest} if args.refine else {}),
+                identity=identity, expected=expected,
                 baseline=vars(baseline), max_growth_gib=LIMIT,
                 continuation_sha256=prior["sha256"], trigger_sha256=prior["trigger_sha256"],
                 config=cfg, persisted_config_sha256=persisted,
@@ -392,7 +452,7 @@ def main():
         info, before_mem = verify_live(watch, cfg, expected)
         journal.add("search_collection_verified", info=info, memory=before_mem)
         p.say("LIVE GREEN, IDLE, EXACT COUNT: PASS")
-        results = benchmark(watch, cases, profiles)
+        results = benchmark(watch, cases, profiles, refine=args.refine)
         info, after_mem = verify_live(watch, cfg, expected)
         check = a.index_check(args.project_root, expected)
         q.verify_index_check(check, expected)
@@ -409,6 +469,15 @@ def main():
                     "12 fixed scenarios, not comprehensive business relevance",
                     "Qdrant only; embedding generation and hybrid SQL/ranking excluded from latency",
                     "Normal start and fresh verified checkpoint remain separate"]}
+        if args.refine:
+            report.update(status="vector_refinement_measured", previous_acceptance=latest)
+            report["limitations"] = [
+                "16 fixed scenarios (12 baseline, 4 new at full scale), not business relevance",
+                "Float32 ANN ignores INT8 but uses the existing graph, not an independently built Float32 graph",
+                "Candidate pool recall uses exact top-30 IDs and source identities, not all tied sources",
+                "First/repeat queries, not guaranteed cold cache",
+                "Qdrant only; embedding generation and hybrid SQL/ranking excluded from latency",
+                "Concurrency deferred until profile selection; normal start and checkpoint remain separate"]
         journal.add("benchmark_verified", result=report)
         watch.check()
     except BaseException as exc:
@@ -445,10 +514,11 @@ def main():
     report["container_stopped"] = True
     with output.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, allow_nan=False)
-    journal.add("vector_benchmark_complete", report=str(output),
-                report_sha256=lm.sha(output.read_bytes()), container_stopped=True,
+    journal.add("vector_refinement_complete" if args.refine else "vector_benchmark_complete",
+                report=str(output), report_sha256=lm.sha(output.read_bytes()), container_stopped=True,
                 production_go=False)
-    p.say("VECTOR BENCHMARK COMPLETE; QDRANT STOPPED")
+    p.say("VECTOR REFINEMENT COMPLETE; QDRANT STOPPED" if args.refine else
+          "VECTOR BENCHMARK COMPLETE; QDRANT STOPPED")
     p.say("REPORT: "+str(output))
     for name, item in report["results"]["profiles"].items():
         p.say(f"{name}: quality_gate={item['quality']['pass']} "
