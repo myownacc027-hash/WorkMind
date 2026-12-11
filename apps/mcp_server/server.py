@@ -55,7 +55,7 @@ mcp = FastMCP(
         "count_workmind_emails, list_workmind_emails or aggregate_workmind_emails. "
         "Their common filters are independent of Qdrant. Distinguish archived "
         "counts from live Outlook and unknown or conflicting mail direction. "
-        "For content questions, use search_workmind first: it combines semantic and lexical "
+        "Use search_workmind first for content questions: it combines semantic and lexical "
         "search across emails, attachments, and imported documents, groups duplicate chunks, "
         "and prioritizes exact identifiers. Use get_workmind_context_bundle "
         "before detailed conclusions to load the source, parent email, "

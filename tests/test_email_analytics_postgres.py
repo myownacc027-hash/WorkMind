@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import sys
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from pydantic import ValidationError
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
@@ -262,6 +267,25 @@ def test_listing_pagination_ties_nulls_and_cursor_binding(archive):
     assert second["count"] == 1 and not second["has_more"]
 
 
+def test_pagination_across_archive_change_has_no_global_snapshot(archive):
+    filters = FIELDS(mailbox=str(MAILBOX_B))
+    first = analytics.list_emails(filters, page_size=1)
+    assert first["has_more"] and not first["cross_page_snapshot"]
+    with archive.begin() as conn:
+        conn.execute(sa.insert(EmailMessage), message(
+            98, "2023-01-01T00:00:00Z", None, "new@example.test", mailbox=MAILBOX_B,
+        ))
+    try:
+        continuation = analytics.list_emails(filters, page_size=100, cursor=first["next_cursor"])
+        assert continuation["count"] == 2 and not continuation["has_more"]
+        assert str(uid(98)) not in {row["source_id"] for row in continuation["results"]}
+        assert analytics.count_emails(filters)["count"] == 4
+        assert not continuation["cross_page_snapshot"]
+    finally:
+        with archive.begin() as conn:
+            conn.execute(sa.delete(EmailMessage).where(EmailMessage.id == uid(98)))
+
+
 def test_group_counts_limits_and_nonadditive_memberships(archive):
     result = analytics.aggregate_emails("sender", day(), group_limit=2)
     assert result["total_count"] == 5 and result["groups_truncated"]
@@ -359,6 +383,65 @@ def test_mcp_contract_and_audit(archive):
     with archive.connect() as conn:
         recorded = set(conn.scalars(sa.select(AgentActionLog.tool_name)))
         assert new <= recorded
+
+
+def test_stdio_mcp_analytics_roundtrip(archive, tmp_path):
+    with archive.connect() as conn:
+        schema = conn.scalar(sa.text("SELECT current_schema()"))
+    assert schema.startswith("analytics_test_")
+    url = archive.url.update_query_dict({"options": f"-csearch_path={schema}"})
+    env = {
+        **os.environ,
+        "DATABASE_URL": url.render_as_string(hide_password=False),
+        "WORKMIND_HOME": str(tmp_path / "workmind"),
+        "OUTLOOK_ACCOUNT_SMTP": OWNER,
+        "OUTLOOK_MAILBOX_NAME": MAILBOX_NAME,
+        "QDRANT_URL": "http://127.0.0.1:1",
+        "EMBEDDING_SERVICE_URL": "http://127.0.0.1:1",
+    }
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "apps.mcp_server.server"],
+        cwd=str(Path(__file__).resolve().parents[1]), env=env,
+    )
+
+    def unpack(result):
+        assert not result.isError
+        value = result.structuredContent
+        if not isinstance(value, dict):
+            value = json.loads(next(item.text for item in result.content if item.type == "text"))
+        if set(value) == {"result"} and isinstance(value["result"], dict):
+            value = value["result"]
+        return value
+
+    async def roundtrip():
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                listing = await session.list_tools()
+                assert len(listing.tools) == 28 and not listing.nextCursor
+                args = {"filters": day().model_dump(mode="json")}
+                result = unpack(await session.call_tool("count_workmind_emails", arguments=args))
+                assert result["count"] == 5
+                first = unpack(await session.call_tool(
+                    "list_workmind_emails", arguments={**args, "page_size": 1},
+                ))
+                assert first["has_more"] and first["next_cursor"]
+                second = unpack(await session.call_tool(
+                    "list_workmind_emails", arguments={
+                        **args, "page_size": 1, "cursor": first["next_cursor"],
+                    },
+                ))
+                assert first["results"][0]["source_id"] != second["results"][0]["source_id"]
+                aggregate = unpack(await session.call_tool(
+                    "aggregate_workmind_emails", arguments={**args, "group_by": "direction"},
+                ))
+                assert aggregate["total_count"] == 5
+                invalid = await session.call_tool(
+                    "count_workmind_emails", arguments={"filters": {"typo": 123}},
+                )
+                assert invalid.isError or unpack(invalid).get("ok") is False
+
+    asyncio.run(asyncio.wait_for(roundtrip(), timeout=120))
 
 
 def test_metadata_scale_120000_without_qdrant(archive):
